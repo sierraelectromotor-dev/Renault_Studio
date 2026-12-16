@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Android build artifacts
+apps/studio-app/android/.gradle/
+apps/studio-app/android/build/
+apps/studio-app/android/app/build/
+apps/studio-app/android/local.properties
+*.apk
+*.aab
+
+# Backups generated during testing
+backups/

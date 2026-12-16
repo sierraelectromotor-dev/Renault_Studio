@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- FTDI FT232R / FT231X (vLinker FS USB, OBDLink EX / SX) -->
+    <usb-device vendor-id="1027" />
+    <!-- Silicon Labs CP210x (ELM327 USB / OBDLink) -->
+    <usb-device vendor-id="4292" />
+    <!-- WCH CH340 / CH341 -->
+    <usb-device vendor-id="6790" />
+    <!-- Prolific PL2303 -->
+    <usb-device vendor-id="1659" />
+</resources>

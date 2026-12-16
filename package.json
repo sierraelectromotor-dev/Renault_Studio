@@ -1,0 +1,24 @@
+{
+  "name": "renault-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Renault Studio v1.0 - Open-source multiplatform automotive UDS/ISO-TP diagnostic, coding & special routines suite (Windows USB & Android Capacitor BT/OTG)",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@renault-studio/app",
+    "build": "npm run build --workspace=@renault-studio/core-uds && npm run build --workspace=@renault-studio/app",
+    "build:core": "npm run build --workspace=@renault-studio/core-uds",
+    "build:app": "npm run build --workspace=@renault-studio/app",
+    "typecheck": "npm run typecheck --workspace=@renault-studio/core-uds && npm run typecheck --workspace=@renault-studio/app",
+    "test": "npm run test --workspace=@renault-studio/core-uds",
+    "cap:sync": "npm run cap:sync --workspace=@renault-studio/app",
+    "cap:android": "npm run cap:android --workspace=@renault-studio/app"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

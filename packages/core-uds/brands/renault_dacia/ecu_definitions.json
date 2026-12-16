@@ -1,0 +1,224 @@
+{
+  "schema": "renault-studio-ddt4all-compatible/1.0",
+  "brandPackage": "renault_dacia",
+  "supportedVehicles": [
+    { "code": "XJD", "name": "Renault / Dacia Duster II (HJD / XJD)", "years": "2018-2025", "canBaud": 500000 },
+    { "code": "H79", "name": "Renault / Dacia Duster I (H79 / HS)", "years": "2010-2019", "canBaud": 500000 },
+    { "code": "X52", "name": "Renault / Dacia Logan & Sandero II (L52 / B52)", "years": "2013-2024", "canBaud": 500000 },
+    { "code": "X62", "name": "Renault Master III (X62)", "years": "2011-2024", "canBaud": 500000 },
+    { "code": "X70", "name": "Renault Master II (X70 — EDC16C36 / EDC15C3)", "years": "1998-2010", "canBaud": 500000 },
+    { "code": "X82", "name": "Renault Trafic III (X82)", "years": "2014-2025", "canBaud": 500000 },
+    { "code": "D23", "name": "Renault Alaskan (D23)", "years": "2017-2024", "canBaud": 500000 },
+    { "code": "X95", "name": "Renault Megane III / Fluence (X95 / L38)", "years": "2009-2017", "canBaud": 500000 }
+  ],
+  "ecus": [
+    {
+      "id": "Injection_SID310_EMS3125",
+      "ddtName": "ECM_SID310_K9K_EMS3125_H4M",
+      "displayName": "Inyección / ECM (SID310 / EMS3125)",
+      "domain": "Powertrain",
+      "protocol": "UDS_CAN_500K",
+      "txId": "7E0",
+      "rxId": "7E8",
+      "models": ["XJD", "H79", "X52", "X82", "D23", "X95"],
+      "defaultSession": "03",
+      "securityLevel": "01",
+      "dids": [
+        { "did": "F190", "name": "VIN del Vehículo", "dataType": "ascii", "bytes": 17, "writable": false },
+        { "did": "F187", "name": "Número de Parte Renault", "dataType": "ascii", "bytes": 10, "writable": false },
+        { "did": "F195", "name": "Versión de Software ECU", "dataType": "ascii", "bytes": 14, "writable": false },
+        { "did": "F18A", "name": "Proveedor de Sistema", "dataType": "ascii", "bytes": 11, "writable": false },
+        { "did": "2101", "name": "Código IMA Inyector Cilindro 1", "dataType": "ascii", "bytes": 6, "writable": true, "category": "injectors" },
+        { "did": "2102", "name": "Código IMA Inyector Cilindro 2", "dataType": "ascii", "bytes": 6, "writable": true, "category": "injectors" },
+        { "did": "2103", "name": "Código IMA Inyector Cilindro 3", "dataType": "ascii", "bytes": 6, "writable": true, "category": "injectors" },
+        { "did": "2104", "name": "Código IMA Inyector Cilindro 4", "dataType": "ascii", "bytes": 6, "writable": true, "category": "injectors" },
+        { "did": "2420", "name": "Masa de Hollín DPF", "dataType": "uint16", "bytes": 2, "scale": 0.1, "offset": 0, "unit": "g", "writable": false, "category": "dpf" },
+        { "did": "2421", "name": "Temperatura Refrigerante Motor", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": -40, "unit": "°C", "writable": false, "category": "dpf" },
+        { "did": "2422", "name": "Presión Diferencial DPF", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "hPa", "writable": false, "category": "dpf" },
+        { "did": "2423", "name": "Temp. Gases Escape Pre-DPF", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "°C", "writable": false, "category": "dpf" }
+      ],
+      "routines": [
+        { "id": "F040", "name": "Regeneración Forzada de DPF", "requiresSecurity": false, "minBatteryVolts": 12.0 }
+      ]
+    },
+    {
+      "id": "Injection_Master3_M9T",
+      "ddtName": "ECM_EDC17C42_EDC17C84_SID309_M9T_X62",
+      "displayName": "Inyección Master III / ECM 2.3 dCi (EDC17 / SID309-310)",
+      "domain": "Powertrain",
+      "protocol": "UDS_CAN_500K / KWP2000_CAN",
+      "txId": "7E0",
+      "rxId": "7E8",
+      "models": ["X62"],
+      "defaultSession": "03",
+      "securityLevel": "01",
+      "dids": [
+        { "did": "F190", "name": "VIN del Vehículo (Master III X62)", "dataType": "ascii", "bytes": 17, "writable": false },
+        { "did": "F187", "name": "Referencia Hardware Renault", "dataType": "ascii", "bytes": 10, "writable": false },
+        { "did": "F195", "name": "Versión Software ECM M9T", "dataType": "ascii", "bytes": 14, "writable": false },
+        { "did": "F18A", "name": "Proveedor ECM (Bosch / Continental)", "dataType": "ascii", "bytes": 14, "writable": false },
+        { "did": "2101", "name": "Código IMA Inyector Cilindro 1", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2102", "name": "Código IMA Inyector Cilindro 2", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2103", "name": "Código IMA Inyector Cilindro 3", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2104", "name": "Código IMA Inyector Cilindro 4", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2420", "name": "Masa de Hollín DPF", "dataType": "uint16", "bytes": 2, "scale": 0.1, "offset": 0, "unit": "g", "writable": false, "category": "dpf" },
+        { "did": "2421", "name": "Temperatura Refrigerante Motor", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": -40, "unit": "°C", "writable": false, "category": "dpf" },
+        { "did": "2422", "name": "Presión Diferencial DPF", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "hPa", "writable": false, "category": "dpf" },
+        { "did": "2423", "name": "Temp. Gases Escape Pre-DPF", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "°C", "writable": false, "category": "dpf" }
+      ],
+      "routines": [
+        { "id": "F040", "name": "Regeneración Forzada DPF (Master III M9T)", "requiresSecurity": false, "minBatteryVolts": 12.0 }
+      ]
+    },
+    {
+      "id": "Injection_EDC16C36_Master2",
+      "ddtName": "EDC16C36_G9U_EDC15C3_X70_Master2",
+      "displayName": "Inyección Master II / ECM (Bosch EDC16C36 / EDC15C3)",
+      "domain": "Powertrain",
+      "protocol": "UDS_CAN_500K / KWP2000_KLINE",
+      "txId": "7E0",
+      "rxId": "7E8",
+      "models": ["X70"],
+      "defaultSession": "03",
+      "securityLevel": "01",
+      "dids": [
+        { "did": "F190", "name": "VIN del Vehículo (Master II X70)", "dataType": "ascii", "bytes": 17, "writable": false },
+        { "did": "F187", "name": "Referencia Hardware Renault / Bosch", "dataType": "ascii", "bytes": 10, "writable": false },
+        { "did": "F195", "name": "Versión Software Bosch EDC16", "dataType": "ascii", "bytes": 14, "writable": false },
+        { "did": "F18A", "name": "Proveedor ECM", "dataType": "ascii", "bytes": 14, "writable": false },
+        { "did": "2110", "name": "Estado Inmovilizador ECM (Banco)", "dataType": "enum", "bytes": 1, "writable": false, "enumMap": { "00": "VIRGEN (Sin código Inmo)", "01": "CODIFICADO (Bloqueado sin UCH)", "02": "DESBLOQUEADO (Autorizado Arranque)" }, "category": "immo" },
+        { "did": "2101", "name": "Código IMA Bosch Inyector Cilindro 1", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2102", "name": "Código IMA Bosch Inyector Cilindro 2", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2103", "name": "Código IMA Bosch Inyector Cilindro 3", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2104", "name": "Código IMA Bosch Inyector Cilindro 4", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2111", "name": "Presión Riel Common Rail", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "bar", "writable": false, "category": "live" },
+        { "did": "2112", "name": "Presión Turbo / Sobrealimentación", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "mbar", "writable": false, "category": "live" },
+        { "did": "2113", "name": "Apertura Válvula EGR", "dataType": "uint8", "bytes": 1, "scale": 1, "offset": 0, "unit": "%", "writable": false, "category": "live" },
+        { "did": "2114", "name": "Voltaje Batería (Sensor ECM)", "dataType": "uint16", "bytes": 2, "scale": 0.1, "offset": 0, "unit": "V", "writable": false, "category": "live" },
+        { "did": "2115", "name": "Temperatura Refrigerante Motor", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": -40, "unit": "°C", "writable": false, "category": "live" },
+        { "did": "2116", "name": "Temperatura Combustible (Gasoil)", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": -40, "unit": "°C", "writable": false, "category": "live" }
+      ],
+      "routines": [
+        { "id": "F040", "name": "Regeneración Forzada DPF (Master II Euro 4)", "requiresSecurity": false, "minBatteryVolts": 12.0 },
+        { "id": "F050", "name": "Reinicio de Autoadaptativos EGR / Caudalímetro", "requiresSecurity": true, "minBatteryVolts": 12.0 }
+      ]
+    },
+    {
+      "id": "UCH_T4_BCM",
+      "ddtName": "T4_VS_BCM_DDT2000_SW14",
+      "displayName": "UCH / BCM Carrocería e Inmovilizador",
+      "domain": "Body & Immo",
+      "protocol": "UDS_CAN_500K",
+      "txId": "745",
+      "rxId": "765",
+      "models": ["XJD", "H79", "X52", "X62", "X70", "X82", "X95"],
+      "defaultSession": "03",
+      "securityLevel": "01",
+      "dids": [
+        { "did": "F190", "name": "VIN Almacenado en UCH", "dataType": "ascii", "bytes": 17, "writable": false },
+        { "did": "F187", "name": "Referencia Hardware UCH", "dataType": "ascii", "bytes": 10, "writable": false },
+        { "did": "F195", "name": "Versión Firmware UCH", "dataType": "ascii", "bytes": 12, "writable": false },
+        { "did": "0102", "name": "Número de Llaves Aprendidas", "dataType": "uint8", "bytes": 1, "writable": false, "category": "immo" },
+        { "did": "0105", "name": "Estado del Inmovilizador", "dataType": "enum", "bytes": 1, "writable": false, "enumMap": { "00": "Virgen / Sin Código", "01": "Codificado / Activo", "02": "Bloqueado" }, "category": "immo" },
+        { "did": "0110", "name": "ISK (In-Vehicle Secret Key - 12B)", "dataType": "hex", "bytes": 12, "writable": false, "category": "immo" },
+        { "did": "0201", "name": "Cierre Automático Puertas (>10 km/h)", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0202", "name": "Limpialuneta Trasero en Reversa", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0203", "name": "Follow-Me-Home (Luces Cortesía)", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0204", "name": "Luces Diurnas (DRL)", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0205", "name": "Antinieblas en Giro (Cornering)", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0206", "name": "Desbloqueo Selectivo Puerta Conductor", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" }
+      ],
+      "routines": [
+        { "id": "F030", "name": "Sesión de Aprendizaje de Llaves / Transponder", "requiresSecurity": true, "minBatteryVolts": 12.2 }
+      ]
+    },
+    {
+      "id": "EPS_DAE_TRW_JTEKT",
+      "ddtName": "DAE_TRW_JTEKT_X52_XJD_v2",
+      "displayName": "Dirección Asistida Eléctrica (EPS / DAE)",
+      "domain": "Chassis & Safety",
+      "protocol": "UDS_CAN_500K",
+      "txId": "742",
+      "rxId": "762",
+      "models": ["XJD", "X52", "X82", "X95"],
+      "defaultSession": "C0",
+      "securityLevel": "01",
+      "dids": [
+        { "did": "F190", "name": "VIN en Módulo EPS", "dataType": "ascii", "bytes": 17, "writable": false },
+        { "did": "F187", "name": "Número de Parte EPS", "dataType": "ascii", "bytes": 10, "writable": false },
+        { "did": "F195", "name": "Versión Software EPS", "dataType": "ascii", "bytes": 13, "writable": false },
+        { "did": "0301", "name": "Estado Código Inmovilizador EPS", "dataType": "enum", "bytes": 1, "writable": false, "enumMap": { "00": "VIRGEN (Listo para emparejar)", "01": "CODIFICADO (Emparejado a UCH)" }, "category": "eps" },
+        { "did": "0302", "name": "Etiqueta Estado Immo", "dataType": "ascii", "bytes": 7, "writable": false, "category": "eps" },
+        { "did": "0303", "name": "Offset Sensor Ángulo Dirección", "dataType": "uint16", "bytes": 2, "scale": 0.1, "offset": 0, "unit": "°", "writable": true, "category": "eps" }
+      ],
+      "routines": [
+        { "id": "F010", "name": "Virginización EPS / Clear Immo Code", "requiresSecurity": true, "minBatteryVolts": 12.2 }
+      ]
+    },
+    {
+      "id": "Airbag_RC5_Continental",
+      "ddtName": "AB90_RC5_Continental_X52_XJD",
+      "displayName": "Airbag / SRS (Continental RC5)",
+      "domain": "Chassis & Safety",
+      "protocol": "UDS_CAN_500K",
+      "txId": "752",
+      "rxId": "772",
+      "models": ["XJD", "H79", "X52", "X62", "X70", "X82", "D23", "X95"],
+      "defaultSession": "C0",
+      "securityLevel": "01",
+      "dids": [
+        { "did": "F190", "name": "VIN en Módulo Airbag", "dataType": "ascii", "bytes": 17, "writable": false },
+        { "did": "F187", "name": "Número de Parte Airbag", "dataType": "ascii", "bytes": 10, "writable": false },
+        { "did": "F195", "name": "Versión Software SRS", "dataType": "ascii", "bytes": 13, "writable": false },
+        { "did": "0401", "name": "Bandera Crash Data Detectado", "dataType": "enum", "bytes": 1, "writable": false, "enumMap": { "00": "LIMPIO (Sin choque)", "01": "CRASH DATA ACTIVO" }, "category": "airbag" },
+        { "did": "0402", "name": "Contador de Eventos de Impacto", "dataType": "uint8", "bytes": 1, "writable": false, "category": "airbag" },
+        { "did": "0403", "name": "Estado de Bloqueo ECU SRS", "dataType": "enum", "bytes": 1, "writable": false, "enumMap": { "00": "DESBLOQUEADO", "01": "BLOQUEADO POST-IMPACTO" }, "category": "airbag" }
+      ],
+      "routines": [
+        { "id": "F020", "name": "Limpieza de Crash Data y Desbloqueo SRS", "requiresSecurity": true, "minBatteryVolts": 12.2 }
+      ]
+    },
+    {
+      "id": "Cluster_TdB_X52_XJD",
+      "ddtName": "Cluster_X52_XJD_v4_0",
+      "displayName": "Cuadro de Instrumentos (TdB / Cluster)",
+      "domain": "Cluster & HMI",
+      "protocol": "UDS_CAN_500K",
+      "txId": "743",
+      "rxId": "763",
+      "models": ["XJD", "H79", "X52", "X62", "X70", "X82", "X95"],
+      "defaultSession": "03",
+      "securityLevel": "01",
+      "dids": [
+        { "did": "F190", "name": "VIN en Cuadro", "dataType": "ascii", "bytes": 17, "writable": false },
+        { "did": "F187", "name": "Referencia Cuadro TdB", "dataType": "ascii", "bytes": 10, "writable": false },
+        { "did": "F195", "name": "Versión Software TdB", "dataType": "ascii", "bytes": 13, "writable": false },
+        { "did": "0501", "name": "Temperatura Exterior en Pantalla", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0502", "name": "Indicador de Cambio de Marcha (GSI)", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0503", "name": "Monitoreo Presión Neumáticos (TPMS/SSPP)", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0504", "name": "Alerta Sonora Cinturón de Seguridad", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0505", "name": "Computadora de Viaje (Consumo/Autonomía)", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" },
+        { "did": "0506", "name": "Retroiluminación Permanente (Modo Escandinavo)", "dataType": "boolean", "bytes": 1, "writable": true, "category": "coding" }
+      ],
+      "routines": []
+    },
+    {
+      "id": "ABS_ESC_Bosch9",
+      "ddtName": "ESC_Bosch_9_1_XJD_X52",
+      "displayName": "ABS / ESC Control de Estabilidad (Bosch 9.1)",
+      "domain": "Chassis & Safety",
+      "protocol": "UDS_CAN_500K",
+      "txId": "740",
+      "rxId": "760",
+      "models": ["XJD", "H79", "X52", "X62", "X70", "X82", "D23", "X95"],
+      "defaultSession": "03",
+      "securityLevel": "01",
+      "dids": [
+        { "did": "F190", "name": "VIN en Módulo ABS/ESC", "dataType": "ascii", "bytes": 17, "writable": false },
+        { "did": "F187", "name": "Número de Parte ABS", "dataType": "ascii", "bytes": 10, "writable": false },
+        { "did": "F195", "name": "Versión Software ABS", "dataType": "ascii", "bytes": 11, "writable": false }
+      ],
+      "routines": []
+    }
+  ]
+}

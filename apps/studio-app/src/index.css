@@ -1,0 +1,14 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2c3a54 #0b0f17;
+  }
+}
+
+.hex-grid {
+  font-variant-numeric: tabular-nums;
+}

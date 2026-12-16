@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@renault-studio/core-uds": ["../../packages/core-uds/index.ts"]
+    }
+  },
+  "include": ["src", "capacitor.config.ts", "vite.config.ts"]
+}

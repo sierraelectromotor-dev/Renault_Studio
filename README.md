@@ -1,0 +1,146 @@
+# Renault Studio v1.0
+
+Aplicación open-source multiplataforma (**Windows USB** + **Android Bluetooth SPP / USB OTG**) de diagnóstico electrónico automotriz, codificación y rutinas especiales sobre **UDS (ISO 14229-1)** e **ISO-TP (ISO 15765-2)**, enfocada inicialmente en vehículos **Renault y Dacia** y preparada para escalar a otras marcas mediante detección automática de **WMI** en el VIN.
+
+---
+
+## 1. Vehículos e Interfaces Soportadas
+
+### Modelos Renault / Dacia (Base DDT4ALL/EcuTweaker desacoplada)
+- **Duster I / II** (`H79` / `XJD` / `HJD`)
+- **Logan II / Sandero II / Stepway** (`L52` / `B52` / `X52`)
+- **Master III** (`X62`)
+- **Master II** (`X70` — Bosch EDC16C36 / EDC15C3, soporte **CAN 500k `ATSP6`** y **K-Line KWP2000 Fast Init `ATSP5`**)
+- **Trafic III** (`X82`)
+- **Alaskan** (`D23`)
+- **Megane III / Fluence** (`X95` / `L38`)
+
+### Interfaces OBD2 Compatibles
+| Interfaz | Chipset | Windows (Web Serial USB) | Android (Capacitor) | Notas |
+| --- | --- | :---: | :---: | --- |
+| **vLinker FS USB** | STN2255 / STN2120 + FTDI | ✅ | ✅ (USB OTG) | Recomendado (`STCSEGR 1`, alta velocidad) |
+| **vLinker FD / MC** | STN2120 / STN2255 BT | ✅ (COM BT) | ✅ (Bluetooth SPP) | Ideal para tablet/móvil Android |
+| **OBDLink EX / SX / MX+** | STN11xx / STN2120 | ✅ | ✅ | Soporte nativo `STCSEGR 1` |
+| **ELM327 v1.5 / v2.3 genuino** | PIC18F25K80 | ✅ | ✅ | Reensamblado ISO-TP por software |
+| **Simulador de Banco** | Integrado en TS | ✅ | ✅ | Pruebas completas sin cable ni vehículo |
+
+---
+
+## 2. Arquitectura Monorepo
+
+```text
+renault-studio/
+├── package.json                        # Workspaces NPM compartiendo @renault-studio/core-uds
+├── README.md
+├── packages/
+│   └── core-uds/                       # Núcleo UDS 100% TypeScript agnóstico de plataforma
+│       ├── index.ts
+│       ├── transport.interface.ts      # Interfaz IOBDTransport (connect, sendRaw, disconnect, listDevices)
+│       ├── bench_simulator.ts          # Simulador CAN/UDS de 6 ECUs Renault/Dacia sin cable
+│       ├── stn_driver.ts               # Driver AT / STN2120 (ATSP6, STCSEGR 1, AT RV, AT SH/CRA/FC)
+│       ├── uds_engine.ts               # Motor ISO 14229-1 (10, 11, 14, 19, 22, 27, 2E, 31, 3E + NRC)
+│       ├── wmi_router.ts               # Enrutador por WMI del VIN (VF1, 9FB, 8A1, UU1, 93Y...)
+│       ├── backup_manager.ts           # Respaldos obligatorios (.json + .bin + CRC32) pre-escritura
+│       └── brands/
+│           └── renault_dacia/
+│               ├── ecu_definitions.json # Base JSON compatible con DDT4ALL / EcuTweaker
+│               ├── security_access.ts   # Arquitectura modular Seed & Key (27 01 / 27 02)
+│               └── wizards/
+│                   ├── eps_wizard.ts    # Dirección Asistida (EPS): respaldo + virginización / Clear Immo
+│                   ├── airbag_wizard.ts # Airbag SRS: respaldo + limpieza de Crash Data y desbloqueo
+│                   ├── uch_keys.ts      # UCH/HFM: lectura de ISK/PIN y aprendizaje de llaves
+│                   ├── injectors_dpf.ts # Codificación inyectores IMA/C2I + Regeneración forzada DPF
+│                   └── cluster_uch.ts   # Codificación visual ON/OFF de Cuadro (TdB) y UCH
+└── apps/
+    └── studio-app/                     # UI React + Vite + TailwindCSS + Capacitor
+        ├── capacitor.config.ts
+        ├── src/
+        │   ├── transports/
+        │   │   ├── windows_webserial.ts # Web Serial API para Windows USB (vLinker FS / FTDI)
+        │   │   └── android_capacitor.ts # Bridge Capacitor hacia OBDLinkPlugin (BT SPP + USB OTG)
+        │   ├── storage/
+        │   │   └── platform_backup.ts   # File System Access API (PC) / Capacitor Filesystem (Android)
+        │   ├── components/              # TopBar, EcuTree, EcuInspector, WizardsPanel, UdsConsole, HexViewer, BackupModal
+        │   └── App.tsx
+        └── android/                     # Proyecto nativo Android (Kotlin/Java) + OBDLinkPlugin.kt
+```
+
+---
+
+## 3. Instalación y Ejecución en Windows (USB / Simulador)
+
+### Requisitos Previos
+- **Node.js 18+** (recomendado 20 o 22 LTS) y **npm 9+**.
+- Navegador **Google Chrome** o **Microsoft Edge** (requerido para **Web Serial API** y **File System Access API**).
+- Drivers FTDI VCP instalados en Windows si usa **vLinker FS USB** (Windows Update suele instalarlos automáticamente).
+
+### Pasos
+```bash
+# 1. Instalar dependencias de todos los workspaces
+npm install
+
+# 2. Ejecutar suite de pruebas unitarias del motor core-uds
+npm test
+
+# 3. Verificación estricta de tipos TypeScript
+npm run typecheck
+
+# 4. Iniciar Renault Studio en modo desarrollo (Windows / Navegador)
+npm run dev
+```
+
+Abre `http://localhost:5173` en Chrome o Edge:
+- **Sin cable (modo banco):** selecciona **Simulador de Banco (vLinker FS STN2120)** y pulsa **Conectar OBD2**.
+- **Con cable vLinker FS USB:** conecta el cable al puerto OBD2 y al USB de Windows, selecciona **Windows USB — Web Serial** y elige el puerto COM FTDI en el selector del navegador.
+- **Carpeta de respaldos en PC:** abre **Respaldos → Vincular Carpeta Local (PC)** para guardar automáticamente todos los `.json` y `.bin` en tu disco duro.
+
+### Compilación de Producción (Web / Desktop)
+```bash
+npm run build
+```
+
+---
+
+## 4. Compilación de APK para Android (Bluetooth SPP + USB OTG)
+
+### Requisitos Previos
+- **Android Studio** (Jellyfish / Ladybug o superior) con **Android SDK 34** y **JDK 17**.
+- Teléfono o tablet Android 7.0+ (API 24+), idealmente con cable adaptador **USB OTG** para vLinker FS o **Bluetooth** para vLinker FD.
+
+### Pasos para Generar el APK
+```bash
+# 1. Compilar el núcleo UDS y la app web React
+npm run build
+
+# 2. Sincronizar assets web y plugins Capacitor hacia apps/studio-app/android
+npm run cap:sync
+
+# 3. Abrir el proyecto nativo en Android Studio
+npm run cap:android
+```
+
+O compilar directamente desde terminal con Gradle:
+```bash
+cd apps/studio-app/android
+./gradlew assembleDebug
+# El APK quedará en: apps/studio-app/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Notas de Uso en Android
+- **Bluetooth SPP (vLinker FD):** empareja primero el adaptador en *Ajustes → Bluetooth* de Android. Al abrir Renault Studio, acepta los permisos `BLUETOOTH_CONNECT` / `BLUETOOTH_SCAN`.
+- **USB OTG (vLinker FS / FTDI / CP210x / CH340):** conecta el adaptador mediante cable OTG. El archivo `res/xml/device_filter.xml` solicitará automáticamente permiso USB Host y abrirá la comunicación serial mediante `usb-serial-for-android`.
+- **Respaldos en Android:** todos los snapshots `.json` y `.bin` se guardan automáticamente en `Documents/RenaultStudio/Backups/`.
+
+---
+
+## 5. Seguridad Operativa y Extensibilidad
+
+1. **Respaldo Obligatorio Pre-Escritura:** Ningún asistente (`EPS`, `Airbag`, `UCH`, `Inyectores`, `Codificación`) escribe en memoria sin antes generar un respaldo `.json` + `.bin` con checksum **CRC32**.
+2. **Protección por Voltaje (`AT RV`):** Los procedimientos críticos verifican voltaje de batería antes de iniciar (≥ 12.2V en EPS/Airbag/UCH, ≥ 12.0V en Inyectores/DPF).
+3. **Seed & Key Modular (`security_access.ts`):** El proyecto incluye un proveedor de banco para pruebas seguras y expone `SecurityAccessManager.registerProvider(...)` para conectar módulos externos/licenciados por ECU sin modificar el núcleo UDS.
+4. **Escalabilidad Multi-Marca (`wmi_router.ts`):** Registra nuevos WMI con `defaultWmiRouter.registerWmi(...)` y añade nuevos paquetes bajo `packages/core-uds/brands/<marca>/`.
+
+---
+
+## Licencia
+MIT — Proyecto de código abierto para diagnóstico educativo, investigación y taller automotriz.

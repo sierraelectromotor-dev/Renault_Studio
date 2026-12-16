@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Renault Studio</string>
+    <string name="title_activity_main">Renault Studio v1.0</string>
+    <string name="package_name">com.renaultstudio.app</string>
+    <string name="custom_url_scheme">com.renaultstudio.app</string>
+</resources>
