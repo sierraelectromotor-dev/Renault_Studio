@@ -13,6 +13,8 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
@@ -28,6 +30,8 @@ import com.hoho.android.usbserial.driver.UsbSerialProber
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -63,10 +67,13 @@ class OBDLinkPlugin : Plugin() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
     // Active transport state
-    private var activeTransport: String? = null // "bluetooth" | "usb"
+    private var activeTransport: String? = null // "bluetooth" | "usb" | "wifi"
     private var btSocket: BluetoothSocket? = null
     private var btInput: InputStream? = null
     private var btOutput: OutputStream? = null
+    private var wifiSocket: Socket? = null
+    private var wifiInput: InputStream? = null
+    private var wifiOutput: OutputStream? = null
 
     private var usbConnection: UsbDeviceConnection? = null
     private var usbPort: UsbSerialPort? = null
@@ -181,7 +188,9 @@ class OBDLinkPlugin : Plugin() {
         val transport = call.getString("transport") ?: "bluetooth"
         closeActiveConnection()
 
-        if (transport == "bluetooth") {
+        if (transport == "wifi") {
+            connectWifiInternal(call)
+        } else if (transport == "bluetooth") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 getPermissionState("bluetooth") != PermissionState.GRANTED
             ) {
@@ -191,6 +200,53 @@ class OBDLinkPlugin : Plugin() {
             connectBluetoothInternal(call)
         } else {
             connectUsbInternal(call)
+        }
+    }
+
+    private fun connectWifiInternal(call: PluginCall) {
+        val host = call.getString("host")?.trim().takeIf { !it.isNullOrEmpty() } ?: "192.168.0.10"
+        val port = call.getInt("port", 35000) ?: 35000
+
+        ioExecutor.execute {
+            try {
+                // Bind explicitly to the Wi-Fi network so Android 10+ does not route over 4G/5G
+                // when the OBD2 hotspot reports no internet connectivity.
+                var socket: Socket? = null
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                if (cm != null) {
+                    @Suppress("DEPRECATION")
+                    for (net in cm.allNetworks) {
+                        val caps = cm.getNetworkCapabilities(net)
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                            socket = net.socketFactory.createSocket()
+                            break
+                        }
+                    }
+                }
+                if (socket == null) {
+                    socket = Socket()
+                }
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(host, port), 4500)
+
+                wifiSocket = socket
+                wifiInput = socket.getInputStream()
+                wifiOutput = socket.getOutputStream()
+                activeTransport = "wifi"
+
+                val devObj = JSObject()
+                devObj.put("id", "$host:$port")
+                devObj.put("name", "OBD2 Wi-Fi ($host:$port)")
+                devObj.put("transport", "wifi")
+
+                val res = JSObject()
+                res.put("connected", true)
+                res.put("device", devObj)
+                call.resolve(res)
+            } catch (e: Exception) {
+                closeActiveConnection()
+                call.reject("Error conectando OBD2 Wi-Fi ($host:$port): ${e.message}", e)
+            }
         }
     }
 
@@ -336,6 +392,7 @@ class OBDLinkPlugin : Plugin() {
                 val payloadBytes = "$cmd\r".toByteArray(StandardCharsets.US_ASCII)
                 val response = when (activeTransport) {
                     "bluetooth" -> exchangeBluetooth(payloadBytes, timeoutMs)
+                    "wifi" -> exchangeStream(wifiInput, wifiOutput, payloadBytes, timeoutMs, "Wi-Fi TCP")
                     "usb" -> exchangeUsb(payloadBytes, timeoutMs)
                     else -> throw IOException("No hay interfaz OBD2 conectada.")
                 }
@@ -349,28 +406,35 @@ class OBDLinkPlugin : Plugin() {
         }
     }
 
-    private fun exchangeBluetooth(txBytes: ByteArray, timeoutMs: Int): String {
-        val out = btOutput ?: throw IOException("Stream TX Bluetooth cerrado.")
-        val input = btInput ?: throw IOException("Stream RX Bluetooth cerrado.")
+    private fun exchangeBluetooth(txBytes: ByteArray, timeoutMs: Int): String =
+        exchangeStream(btInput, btOutput, txBytes, timeoutMs, "Bluetooth SPP")
 
-        // Drain stale bytes if any
-        while (input.available() > 0) {
-            input.read()
+    private fun exchangeStream(
+        input: InputStream?,
+        out: OutputStream?,
+        txBytes: ByteArray,
+        timeoutMs: Int,
+        label: String
+    ): String {
+        val o = out ?: throw IOException("Stream TX $label cerrado.")
+        val i = input ?: throw IOException("Stream RX $label cerrado.")
+
+        while (i.available() > 0) {
+            i.read()
         }
 
-        out.write(txBytes)
-        out.flush()
+        o.write(txBytes)
+        o.flush()
 
         val sb = StringBuilder()
         val deadline = System.currentTimeMillis() + timeoutMs
         val buf = ByteArray(256)
 
         while (System.currentTimeMillis() < deadline) {
-            if (input.available() > 0) {
-                val n = input.read(buf)
+            if (i.available() > 0) {
+                val n = i.read(buf)
                 if (n > 0) {
-                    val chunk = String(buf, 0, n, StandardCharsets.US_ASCII)
-                    sb.append(chunk)
+                    sb.append(String(buf, 0, n, StandardCharsets.US_ASCII))
                     val promptIdx = sb.indexOf(">")
                     if (promptIdx >= 0) {
                         return sb.substring(0, promptIdx).trim()
@@ -380,7 +444,7 @@ class OBDLinkPlugin : Plugin() {
                 Thread.sleep(5)
             }
         }
-        throw IOException("Timeout ($timeoutMs ms) esperando prompt '>' por Bluetooth SPP.")
+        throw IOException("Timeout ($timeoutMs ms) esperando prompt '>' por $label.")
     }
 
     private fun exchangeUsb(txBytes: ByteArray, timeoutMs: Int): String {
@@ -428,6 +492,13 @@ class OBDLinkPlugin : Plugin() {
         btInput = null
         btOutput = null
         btSocket = null
+
+        try { wifiInput?.close() } catch (_: Exception) {}
+        try { wifiOutput?.close() } catch (_: Exception) {}
+        try { wifiSocket?.close() } catch (_: Exception) {}
+        wifiInput = null
+        wifiOutput = null
+        wifiSocket = null
 
         try { usbPort?.close() } catch (_: Exception) {}
         try { usbConnection?.close() } catch (_: Exception) {}

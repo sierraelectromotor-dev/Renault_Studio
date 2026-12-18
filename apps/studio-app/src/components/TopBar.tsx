@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Activity,
   BatteryCharging,
   BatteryWarning,
   FileDown,
@@ -19,6 +20,10 @@ import type {
 interface TopBarProps {
   transportKind: TransportKind;
   onTransportKindChange: (kind: TransportKind) => void;
+  wifiHost: string;
+  onWifiHostChange: (host: string) => void;
+  wifiPort: number;
+  onWifiPortChange: (port: number) => void;
   simProfile: BenchVehicleProfile;
   onSimProfileChange: (profile: BenchVehicleProfile) => void;
   connected: boolean;
@@ -28,6 +33,7 @@ interface TopBarProps {
   adapterInfo: AdapterInfo | null;
   batteryVoltage: number | null;
   onRefreshVoltage: () => void;
+  onOpenBatteryTest: () => void;
   backupCount: number;
   onOpenBackups: () => void;
   canGenerateReport: boolean;
@@ -38,6 +44,10 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   transportKind,
   onTransportKindChange,
+  wifiHost,
+  onWifiHostChange,
+  wifiPort,
+  onWifiPortChange,
   simProfile,
   onSimProfileChange,
   connected,
@@ -47,6 +57,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   adapterInfo,
   batteryVoltage,
   onRefreshVoltage,
+  onOpenBatteryTest,
   backupCount,
   onOpenBackups,
   canGenerateReport,
@@ -158,10 +169,35 @@ export const TopBar: React.FC<TopBarProps> = ({
             className="rounded-lg border border-renault-border bg-renault-card px-2.5 py-1.5 text-xs text-slate-100 focus:border-renault-gold focus:outline-none disabled:opacity-50"
           >
             <option value="web-serial">USB Windows (Web Serial)</option>
+            <option value="wifi-tcp">OBD2 Wi-Fi (TCP)</option>
             <option value="android-bluetooth">Bluetooth Android (SPP)</option>
             <option value="android-usb-otg">USB OTG Android</option>
             <option value="simulator">Simulador de Banco</option>
           </select>
+
+          {transportKind === 'wifi-tcp' && (
+            <div className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-renault-card px-2 py-1 text-xs">
+              <input
+                type="text"
+                aria-label="IP adaptador Wi-Fi"
+                disabled={connected || connecting}
+                value={wifiHost}
+                onChange={(e) => onWifiHostChange(e.target.value)}
+                placeholder="192.168.0.10"
+                className="w-24 bg-transparent font-mono text-[11px] text-sky-200 focus:outline-none disabled:opacity-50"
+              />
+              <span className="text-slate-500">:</span>
+              <input
+                type="number"
+                aria-label="Puerto adaptador Wi-Fi"
+                disabled={connected || connecting}
+                value={wifiPort}
+                onChange={(e) => onWifiPortChange(Number(e.target.value) || 35000)}
+                placeholder="35000"
+                className="w-14 bg-transparent font-mono text-[11px] text-sky-200 focus:outline-none disabled:opacity-50"
+              />
+            </div>
+          )}
 
           {transportKind === 'simulator' && (
             <select
@@ -218,6 +254,17 @@ export const TopBar: React.FC<TopBarProps> = ({
               <BatteryCharging className="h-3.5 w-3.5" />
             )}
             <span>{batteryVoltage !== null ? `${batteryVoltage.toFixed(1)}V` : '--.-V'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenBatteryTest}
+            disabled={!connected}
+            title="Prueba guiada de batería, caída en arranque y alternador"
+            className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2 py-1.5 text-xs font-medium text-slate-200 hover:border-renault-gold/60 transition disabled:opacity-40"
+          >
+            <Activity className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="hidden md:inline text-[11px]">Test Bat.</span>
           </button>
 
           <button

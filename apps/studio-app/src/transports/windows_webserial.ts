@@ -56,6 +56,42 @@ export function isWebSerialSupported(): boolean {
   return typeof navigator !== 'undefined' && Boolean((navigator as unknown as WebSerialNavigator).serial);
 }
 
+const GLOBAL_SERIAL_KEY = '__renaultStudioActiveWebSerial';
+
+function getGlobalActiveSerial(): WindowsWebSerialTransport | null {
+  return ((globalThis as unknown as Record<string, unknown>)[GLOBAL_SERIAL_KEY] as WindowsWebSerialTransport | null) ?? null;
+}
+
+function setGlobalActiveSerial(instance: WindowsWebSerialTransport | null): void {
+  (globalThis as unknown as Record<string, unknown>)[GLOBAL_SERIAL_KEY] = instance;
+}
+
+async function forceCloseStalePort(port: WebSerialPort): Promise<void> {
+  try {
+    if (port.readable) {
+      const r = port.readable.getReader();
+      await r.cancel().catch(() => undefined);
+      r.releaseLock();
+    }
+  } catch {
+    // Ignore if already locked/closed
+  }
+  try {
+    if (port.writable) {
+      const w = port.writable.getWriter();
+      await w.abort().catch(() => undefined);
+      w.releaseLock();
+    }
+  } catch {
+    // Ignore if already locked/closed
+  }
+  try {
+    await port.close();
+  } catch {
+    // Ignore if already closed
+  }
+}
+
 export class WindowsWebSerialTransport implements IOBDTransport {
   readonly name = 'Windows USB (Web Serial — vLinker FS / STN2120)';
   readonly kind = 'web-serial' as const;
@@ -131,6 +167,12 @@ export class WindowsWebSerialTransport implements IOBDTransport {
       await this.disconnect();
     }
 
+    // Release any orphaned Web Serial instance left open by a Vite HMR reload or previous tab state
+    const prevGlobal = getGlobalActiveSerial();
+    if (prevGlobal && prevGlobal !== this) {
+      await prevGlobal.disconnect().catch(() => undefined);
+    }
+
     const baudRate = options?.baudRate ?? 115200;
     let selectedPort: WebSerialPort | null = null;
 
@@ -148,16 +190,41 @@ export class WindowsWebSerialTransport implements IOBDTransport {
       selectedPort = await serial.requestPort({ filters: OBD_USB_FILTERS });
     }
 
-    await selectedPort.open({
-      baudRate,
-      dataBits: 8,
-      stopBits: 1,
-      parity: 'none',
-      bufferSize: 8192,
-      flowControl: 'none',
-    });
+    // If the selected port is still open (e.g. after HMR or failed init), close it cleanly before reopening
+    if (selectedPort.readable || selectedPort.writable) {
+      await forceCloseStalePort(selectedPort);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    try {
+      await selectedPort.open({
+        baudRate,
+        dataBits: 8,
+        stopBits: 1,
+        parity: 'none',
+        bufferSize: 8192,
+        flowControl: 'none',
+      });
+    } catch (openErr) {
+      const msg = openErr instanceof Error ? openErr.message : String(openErr);
+      if (/already open/i.test(msg)) {
+        await forceCloseStalePort(selectedPort);
+        await new Promise((r) => setTimeout(r, 200));
+        await selectedPort.open({
+          baudRate,
+          dataBits: 8,
+          stopBits: 1,
+          parity: 'none',
+          bufferSize: 8192,
+          flowControl: 'none',
+        });
+      } else {
+        throw openErr;
+      }
+    }
 
     this.port = selectedPort;
+    setGlobalActiveSerial(this);
     this.currentBaudRate = baudRate;
     this.connected = true;
     this.rxBuffer = '';
@@ -386,6 +453,9 @@ export class WindowsWebSerialTransport implements IOBDTransport {
         // Port may already be closed
       }
       this.port = null;
+    }
+    if (getGlobalActiveSerial() === this) {
+      setGlobalActiveSerial(null);
     }
   }
 }

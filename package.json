@@ -16,7 +16,8 @@
     "typecheck": "npm run typecheck --workspace=@renault-studio/core-uds && npm run typecheck --workspace=@renault-studio/app",
     "test": "npm run test --workspace=@renault-studio/core-uds",
     "cap:sync": "npm run cap:sync --workspace=@renault-studio/app",
-    "cap:android": "npm run cap:android --workspace=@renault-studio/app"
+    "cap:android": "npm run cap:android --workspace=@renault-studio/app",
+    "build:portable": "npm run build && node scripts/build-portable.mjs"
   },
   "engines": {
     "node": ">=18.0.0"

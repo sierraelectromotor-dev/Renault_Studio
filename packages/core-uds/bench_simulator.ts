@@ -152,14 +152,22 @@ export class BenchSimulatorTransport implements IOBDTransport {
             F187: asciiToHex('237104821R'), // Renault Master III M9T Part Number
             F195: asciiToHex('SW_EDC17C42_M9T'),
             F18A: asciiToHex('BOSCH EDC17C42'),
-            '2101': asciiToHex('7H8K9M2'),
-            '2102': asciiToHex('6G7J8L3'),
-            '2103': asciiToHex('5F6H7K4'),
-            '2104': asciiToHex('4E5G6J5'),
-            '2420': '00F0', // 24.0 g soot
-            '2421': '007D', // 85°C coolant
-            '2422': '002C', // 44 hPa diff pressure
-            '2423': '01AE', // 430°C pre-DPF
+            // Official Renault DDT2000 Bosch EDC17C42 IMA DIDs (7 ASCII chars each)
+            FDC5: asciiToHex('7H8K9M2'), // Cylinder 1
+            FD0E: asciiToHex('6G7J8L3'), // Cylinder 2
+            FD0F: asciiToHex('8P1PCIB'), // Cylinder 3 (real Bosch code containing 'I')
+            FD10: asciiToHex('4E5G6J5'), // Cylinder 4
+            // Combined FDC4 is stored in Bosch firing order 1-3-4-2 (Cyl1, Cyl3, Cyl4, Cyl2)
+            FDC4: asciiToHex('7H8K9M28P1PCIB4E5G6J56G7J8L3'),
+            // Real EDC17C42 DID 2101 = OWE oil drain type (NOT injectors!)
+            '2101': '01',
+            // Official EDC17C42 DPF DIDs:
+            '222F': '01', // Cruise control / speed limiter (RV/LV) enabled
+            '242C': '0960', // Soot mass: 2400 * 0.01 = 24.0 g
+            F405: '7D', // Coolant temp OBD: 125 - 40 = 85°C
+            '2001': '0DFC', // Coolant temp native: 3580 * 0.1 - 273 = 85.0°C
+            '2542': '802C', // Diff pressure: 32812 - 32768 = 44 hPa
+            '2442': '1B76', // Upstream temp: (7030 - 2730) * 0.1 = 430°C
           }
         : isMaster2
         ? {
@@ -167,11 +175,9 @@ export class BenchSimulatorTransport implements IOBDTransport {
             F187: asciiToHex('8200635663'), // Renault / Bosch EDC16C36 Part Number
             F195: asciiToHex('SW_1037388163 '),
             F18A: asciiToHex('BOSCH EDC16C36'),
-            // Bosch 7-char IMA injector codes (2.5 dCi G9U)
-            '2101': asciiToHex('8A7H2K9'),
-            '2102': asciiToHex('7B6G3M8'),
-            '2103': asciiToHex('9C5F4N7'),
-            '2104': asciiToHex('6D8E5P2'),
+            // EDC16C36 stores IMA codes in KWP 21 AD (7 ASCII chars x 4)
+            _KWP_21AD: asciiToHex('8A7H2K97B6G3M89C5F4N76D8E5P2'),
+            '2E0A': '00', // IMA write status OK
             // Master II X70 ECM bench parameters
             '2110': '01', // Immo state: 01 = CODED (locked on bench without UCH)
             '2111': '0140', // Rail pressure: 320 bar (idle/crank)
@@ -180,27 +186,26 @@ export class BenchSimulatorTransport implements IOBDTransport {
             '2114': '007E', // ECM battery voltage: 12.6 V (0x7E = 126 * 0.1)
             '2115': '0041', // Coolant temp: 25°C (25 + 40 = 65 = 0x41 on bench)
             '2116': '003E', // Fuel temp: 22°C (22 + 40 = 62 = 0x3E)
-            // Also keep DPF DIDs populated for Euro 4 Master II FAP variants
-            '2420': '0104', // 26.0 g soot
-            '2421': '007A', // 82°C
-            '2422': '0038', // 56 hPa
-            '2423': '01F4', // 500°C
+            // Also keep official DPF DIDs populated for Euro 4 Master II FAP variants
+            '242C': '0A28', // 2600 * 0.01 = 26.0 g soot
+            F405: '7A', // 122 - 40 = 82°C
+            '2542': '8038', // 56 hPa
+            '2442': '1E32', // (7730 - 2730) * 0.1 = 500°C
           }
         : {
             F190: vinHex,
             F187: asciiToHex('237108941R'), // Renault Part Number
             F195: asciiToHex('SW_SID310_941R'),
             F18A: asciiToHex('CONTINENTAL'),
-            // Injector IMA / C2I 6-character alphanumeric codes (4 cylinders)
-            '2101': asciiToHex('A1B2C3'),
-            '2102': asciiToHex('D4E5F6'),
-            '2103': asciiToHex('7G8H9J'),
-            '2104': asciiToHex('K2M3N4'),
-            // Live DPF telemetry DIDs
-            '2420': '011C', // 28.4g soot
-            '2421': '007C', // 84°C coolant
-            '2422': '0042', // DPF differential pressure: 66 hPa
-            '2423': '023A', // Exhaust gas temp upstream DPF: 570°C
+            // Continental SID3xx stores 6-char C2I codes in KWP 21 AD (6 ASCII chars x 4)
+            // Note: on SID310, DID FDC4 is 1-bit fuel heater command (must NEVER be read as IMA!)
+            FDC4: '00',
+            _KWP_21AD: asciiToHex('A1B2C3D4E5F67G8H9JK2M3N4'),
+            // Live DPF telemetry DIDs (official Renault EDC17/SID scaling)
+            '242C': '0B18', // 2840 * 0.01 = 28.4 g soot
+            F405: '7C', // 124 - 40 = 84°C coolant
+            '2542': '8042', // 32834 - 32768 = 66 hPa diff pressure
+            '2442': '20EE', // (8430 - 2730) * 0.1 = 570°C pre-DPF
           },
       dtcs: isMaster3
         ? [
@@ -701,6 +706,16 @@ export class BenchSimulatorTransport implements IOBDTransport {
           // 59 02 FF <dtcs...>
           return `5902FF${filtered.join('')}`;
         }
+        if (sub === '04' && req.length >= 10) {
+          // Freeze Frame snapshot: 59 04 <DTC:3B> <Status:1B> 01 <NumDids:04> F40C(RPM) F405(ECT) F442(VBat) 2006(km)
+          const dtc = req.slice(4, 10);
+          return `5904${dtc}090104F40C0C80F4057DF44230D420060249F0`;
+        }
+        if (sub === '06' && req.length >= 10) {
+          // Extended Data: 59 06 <DTC:3B> <Status:1B> 01 <Occ:03> <Aging:05>
+          const dtc = req.slice(4, 10);
+          return `5906${dtc}09010305`;
+        }
         return '7F1912';
       }
 
@@ -723,6 +738,14 @@ export class BenchSimulatorTransport implements IOBDTransport {
         if (lid === '80') {
           // 61 80 <5B part> <3B supplier "001"=Bosch> <5B HW> <2B SW> <2B Ed>
           return `61802371048210${asciiToHex('001')}028101849710375214`;
+        }
+        if (lid === 'AD' && ecu.dids['_KWP_21AD']) {
+          // Trame AD - IMA : lecture corrections -> 61 AD <status:1B> <4x7B or 4x6B ASCII>
+          return `61AD00${ecu.dids['_KWP_21AD']}`;
+        }
+        if (lid === 'DA' && ecu.dids['_KWP_21DA']) {
+          // Trame DA - EDC16C3 VCDD IMA -> 61 DA <status:1B> <4x6B ASCII>
+          return `61DA00${ecu.dids['_KWP_21DA']}`;
         }
         return '7F2131';
       }
@@ -768,6 +791,15 @@ export class BenchSimulatorTransport implements IOBDTransport {
           return '7F2E7F'; // must be in extended/supplier session
         }
         // Protected write DIDs require Security Access on ECM, EPS, Airbag
+        // (Except official EDC17C42 maintenance Reinit_DIDs which Renault allows in session 10 C0)
+        const edc17ReinitDids = [
+          '2112', '222F', '2425', '2426', '2427', '2428', '2429', '242A', '2477', '2478', '2479',
+          '2495', '2496', '2497', '2499', '24A5', '24A7', '24C2', 'FD93', 'FDC7', 'FDC9',
+        ];
+        if (ecu.txId === '7E0' && edc17ReinitDids.includes(did)) {
+          ecu.dids[did] = data;
+          return `6E${did}`;
+        }
         if (['7E0', '742', '752'].includes(ecu.txId) && ecu.unlockedLevel === 0) {
           return '7F2E33'; // securityAccessDenied
         }
@@ -775,7 +807,35 @@ export class BenchSimulatorTransport implements IOBDTransport {
           return '7F2E31';
         }
         ecu.dids[did] = data;
+        // Keep combined EDC17 IMA DID FDC4 synchronized in firing order 1-3-4-2
+        if (['FDC5', 'FD0E', 'FD0F', 'FD10'].includes(did) && ecu.dids['FDC4']) {
+          ecu.dids['FDC4'] = `${ecu.dids['FDC5']}${ecu.dids['FD0F']}${ecu.dids['FD10']}${ecu.dids['FD0E']}`;
+        }
         return `6E${did}`;
+      }
+
+      case '3B': {
+        // KWP2000 WriteDataByLocalIdentifier (e.g. 3B AD FF <28B/24B> or 3B DA FF <24B>)
+        if (ecu.session === 0x01) return '7F3B7F';
+        const lid = req.slice(2, 4);
+        const selector = req.slice(4, 6);
+        const payload = req.slice(6);
+        if (lid === '81' && req.length >= 42) {
+          // 3B 81 <17B VIN = 34 hex chars> <2B CRC = 4 hex chars>
+          ecu.dids['F190'] = req.slice(4, 38);
+          return '7B81';
+        }
+        if (lid === 'AD' && selector === 'FF' && ecu.dids['_KWP_21AD']) {
+          if (payload.length !== ecu.dids['_KWP_21AD'].length) return '7F3B13';
+          ecu.dids['_KWP_21AD'] = payload;
+          return '7BAD';
+        }
+        if (lid === 'DA' && selector === 'FF' && ecu.dids['_KWP_21DA']) {
+          if (payload.length !== ecu.dids['_KWP_21DA'].length) return '7F3B13';
+          ecu.dids['_KWP_21DA'] = payload;
+          return '7BDA';
+        }
+        return '7F3B31';
       }
 
       case '30': {
@@ -812,15 +872,41 @@ export class BenchSimulatorTransport implements IOBDTransport {
       case '32': {
         // Service 0x32: KWP2000 StopRoutineByLocalIdentifier (32 <RID:1B> 00)
         const rid = req.slice(2, 4) || '00';
+        if (rid === '0D') ecu.dpfRegenActive = false;
         ecu.activeActuatorLid = null;
         return `72${rid}02`;
       }
 
       case '31': {
-        // Support KWP2000 3-byte StartRoutineByLocalIdentifier (31 <RID:1B> <Option:1B>, e.g. 31 03 00 Fuel Cut)
+        // Support KWP2000 3-byte StartRoutineByLocalIdentifier (31 <RID:1B> <Option:1B>, e.g. 31 0D 00 FAP regen)
         if (req.length === 6) {
           const rid = req.slice(2, 4);
           const opt = req.slice(4, 6);
+          if (ecu.txId === '7E0' && rid === '0D') {
+            if (opt === '00') {
+              if (this.batteryVoltage < 11.8) return '7F3122';
+              ecu.dpfRegenActive = true;
+              ecu.dpfRegenProgress = 25;
+              ecu.dids['2442'] = '22E2'; // 620°C
+              return '710D01'; // 0x01 = in progress
+            }
+            if (opt === '01') {
+              if (ecu.dpfRegenActive) {
+                ecu.dpfRegenProgress = Math.min(100, ecu.dpfRegenProgress + 25);
+                const sootCg = Math.max(250, Math.round(2840 * (1 - ecu.dpfRegenProgress / 105)));
+                ecu.dids['242C'] = sootCg.toString(16).toUpperCase().padStart(4, '0');
+                if (ecu.dpfRegenProgress >= 100) {
+                  ecu.dpfRegenActive = false;
+                  ecu.dids['2542'] = '800E'; // 14 hPa
+                  ecu.dids['2442'] = '1662'; // 300°C
+                  ecu.dtcs = ecu.dtcs.filter((d) => !d.startsWith('2002'));
+                  return '710D02'; // 0x02 = complete OK
+                }
+                return '710D01';
+              }
+              return '710D02';
+            }
+          }
           if (opt === '00') {
             ecu.activeActuatorLid = `R${rid}`;
             return `71${rid}01`; // Routine in progress
@@ -901,7 +987,7 @@ export class BenchSimulatorTransport implements IOBDTransport {
         if (this.batteryVoltage < 11.8) return '7F3122';
         ecu.dpfRegenActive = true;
         ecu.dpfRegenProgress = 25;
-        ecu.dids['2423'] = '026C'; // 620°C regen exhaust temp
+        ecu.dids['2442'] = '22E2'; // (8930 - 2730) * 0.1 = 620°C regen exhaust temp
         return `7101${rid}0119`; // 01 = Running, 0x19 = 25%
       }
       if (sub === '02') {
@@ -911,12 +997,12 @@ export class BenchSimulatorTransport implements IOBDTransport {
       if (sub === '03') {
         if (ecu.dpfRegenActive) {
           ecu.dpfRegenProgress = Math.min(100, ecu.dpfRegenProgress + 25);
-          const sootRemaining = Math.max(25, Math.round(284 * (1 - ecu.dpfRegenProgress / 105)));
-          ecu.dids['2420'] = sootRemaining.toString(16).toUpperCase().padStart(4, '0');
+          const sootCentiGrams = Math.max(250, Math.round(2840 * (1 - ecu.dpfRegenProgress / 105)));
+          ecu.dids['242C'] = sootCentiGrams.toString(16).toUpperCase().padStart(4, '0');
           if (ecu.dpfRegenProgress >= 100) {
             ecu.dpfRegenActive = false;
-            ecu.dids['2422'] = '000E'; // Clean diff pressure 14 hPa
-            ecu.dids['2423'] = '012C'; // Cooling down 300°C
+            ecu.dids['2542'] = '800E'; // Clean diff pressure: 32782 - 32768 = 14 hPa
+            ecu.dids['2442'] = '1662'; // Cooling down: (5730 - 2730) * 0.1 = 300°C
             ecu.dtcs = ecu.dtcs.filter((d) => !d.startsWith('2002'));
             return `7103${rid}0064`; // 00 = Completed, 0x64 = 100%
           }

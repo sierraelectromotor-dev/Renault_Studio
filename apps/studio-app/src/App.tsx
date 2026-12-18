@@ -3,6 +3,7 @@ import { Car, Cpu, RefreshCw, Sparkles, Terminal } from 'lucide-react';
 import {
   BackupManager,
   BenchSimulatorTransport,
+  getSpecialRoutinesForEcu,
   NetworkScanner,
   RENAULT_DACIA_DB,
   StnDriver,
@@ -25,6 +26,7 @@ import {
   isWebSerialSupported,
 } from './transports/windows_webserial';
 import { AndroidCapacitorTransport, isAndroidCapacitorRuntime } from './transports/android_capacitor';
+import { WifiTcpTransport } from './transports/wifi_tcp';
 import { PlatformBackupStorage } from './storage/platform_backup';
 import { TopBar } from './components/TopBar';
 import { EcuTree, type EcuScanStatus } from './components/EcuTree';
@@ -33,8 +35,17 @@ import { WizardsPanel } from './components/WizardsPanel';
 import { UdsConsole } from './components/UdsConsole';
 import { HexViewer } from './components/HexViewer';
 import { BackupModal } from './components/BackupModal';
+import { BatteryTestModal } from './components/BatteryTestModal';
+import { ReportModal } from './components/ReportModal';
 import { lookupDtcDescriptions } from './services/ddt_client';
-import { generateDiagnosticPdfReport } from './services/pdf_report';
+import {
+  buildScanSnapshot,
+  clearPreScanSnapshot,
+  generateDiagnosticPdfReport,
+  loadPreScanSnapshot,
+  savePreScanSnapshot,
+  type ScanSnapshotRecord,
+} from './services/pdf_report';
 
 type MainWorkspaceTab = 'inspector' | 'wizards' | 'console';
 
@@ -74,6 +85,8 @@ export default function App() {
     return 'simulator';
   });
   const [simProfile, setSimProfile] = React.useState<BenchVehicleProfile>('master3_m9t');
+  const [wifiHost, setWifiHost] = React.useState<string>('192.168.0.10');
+  const [wifiPort, setWifiPort] = React.useState<number>(35000);
   const [connected, setConnected] = React.useState(false);
   const [connecting, setConnecting] = React.useState(false);
   const [connectionError, setConnectionError] = React.useState<string | null>(null);
@@ -105,8 +118,11 @@ export default function App() {
 
   const [backups, setBackups] = React.useState<EcuBackupRecord[]>([]);
   const [backupsOpen, setBackupsOpen] = React.useState(false);
+  const [batteryTestOpen, setBatteryTestOpen] = React.useState(false);
   const [globalDtcDict, setGlobalDtcDict] = React.useState<Record<string, string>>({});
   const [generatingReport, setGeneratingReport] = React.useState(false);
+  const [reportModalOpen, setReportModalOpen] = React.useState(false);
+  const [preScan, setPreScan] = React.useState<ScanSnapshotRecord | null>(null);
 
   const storageRef = React.useRef<PlatformBackupStorage>(new PlatformBackupStorage());
   const backupManagerRef = React.useRef<BackupManager>(new BackupManager(storageRef.current));
@@ -129,6 +145,31 @@ export default function App() {
   React.useEffect(() => {
     refreshBackups();
   }, [refreshBackups]);
+
+  // Ensure serial port and temporary STN fast baud are always released on unmount / HMR / reload
+  React.useEffect(() => {
+    const cleanup = () => {
+      scannerRef.current?.abort();
+      udsRef.current?.stopKeepAlive();
+      driverRef.current?.dispose();
+      transportRef.current?.disconnect().catch(() => undefined);
+    };
+    window.addEventListener('beforeunload', cleanup);
+    return () => {
+      window.removeEventListener('beforeunload', cleanup);
+      cleanup();
+    };
+  }, []);
+
+  const ecuRoutineCount = React.useMemo(
+    () =>
+      getSpecialRoutinesForEcu(selectedEcu.txId, {
+        modelCode: detectedVehicle?.detectedModelCode ?? selectedModel,
+        ecuId: selectedEcu.id,
+        hardwareHint: detectedVehicle?.ecmPartNumber ?? undefined,
+      }).length,
+    [detectedVehicle?.detectedModelCode, detectedVehicle?.ecmPartNumber, selectedEcu.id, selectedEcu.txId, selectedModel]
+  );
 
   const handleInspectHex = React.useCallback((title: string, hex: string, subtitle?: string) => {
     setHexView({ title, hex, subtitle });
@@ -219,8 +260,9 @@ export default function App() {
   const handleConnect = async () => {
     setConnecting(true);
     setConnectionError(null);
+    let transport: IOBDTransport | null = null;
+    let driver: StnDriver | null = null;
     try {
-      let transport: IOBDTransport;
       if (transportKind === 'simulator') {
         transport = new BenchSimulatorTransport({
           profile: simProfile,
@@ -229,14 +271,20 @@ export default function App() {
         });
       } else if (transportKind === 'web-serial') {
         transport = new WindowsWebSerialTransport();
+      } else if (transportKind === 'wifi-tcp') {
+        transport = new WifiTcpTransport();
       } else if (transportKind === 'android-bluetooth') {
         transport = new AndroidCapacitorTransport('bluetooth');
       } else {
         transport = new AndroidCapacitorTransport('usb');
       }
 
-      await transport.connect({ baudRate: 115200 });
-      const driver = new StnDriver(transport);
+      await transport.connect(
+        transportKind === 'wifi-tcp'
+          ? { host: wifiHost, port: wifiPort }
+          : { baudRate: 115200 }
+      );
+      driver = new StnDriver(transport);
       const isUsbSerial = transportKind === 'web-serial' || transportKind === 'android-usb-otg';
       const info = await driver.initialize(isUsbSerial ? { enableFastBaud: true } : undefined);
       const uds = new UdsEngine(driver);
@@ -259,6 +307,10 @@ export default function App() {
 
       await runFullNetworkScan(uds);
     } catch (err) {
+      // Never leak an open COM/USB/BT port if initialization (ATZ/baud probe/scan) throws
+      await driver?.restoreDefaultBaudBeforeDisconnect().catch(() => undefined);
+      driver?.dispose();
+      await transport?.disconnect().catch(() => undefined);
       setConnectionError(err instanceof Error ? err.message : String(err));
       setConnected(false);
       setScanningBus(false);
@@ -410,7 +462,37 @@ export default function App() {
     [allEcus, scanMap]
   );
 
-  const handleGenerateReport = async () => {
+  const currentVinKey = detectedVehicle?.vin ?? decodedVin?.vin ?? 'NO_VIN';
+
+  const handleOpenReportModal = () => {
+    if (scannedModuleCount === 0) return;
+    setPreScan(loadPreScanSnapshot(currentVinKey));
+    setReportModalOpen(true);
+  };
+
+  const handleSavePreScan = () => {
+    const modelObj = RENAULT_DACIA_DB.supportedVehicles.find((v) => v.code === selectedModel);
+    const snap = buildScanSnapshot(
+      currentVinKey,
+      detectedVehicle?.detectedModelName ?? modelObj?.name ?? selectedModel,
+      allEcus,
+      scanMap
+    );
+    savePreScanSnapshot(snap);
+    setPreScan(snap);
+  };
+
+  const handleClearPreScan = () => {
+    clearPreScanSnapshot(currentVinKey);
+    setPreScan(null);
+  };
+
+  const handleGenerateReport = async (opts?: {
+    workshopName: string;
+    mileageKm: string;
+    technicianNotes: string;
+    includePreScan: boolean;
+  }) => {
     if (scannedModuleCount === 0 || generatingReport) return;
     setGeneratingReport(true);
     try {
@@ -446,7 +528,12 @@ export default function App() {
         adapterInfo,
         batteryVoltage,
         dtcDictionary: mergedDict,
+        workshopName: opts?.workshopName,
+        mileageKm: opts?.mileageKm,
+        technicianNotes: opts?.technicianNotes,
+        preScanSnapshot: opts?.includePreScan ? preScan : null,
       });
+      setReportModalOpen(false);
     } catch (err) {
       setConnectionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -459,6 +546,10 @@ export default function App() {
       <TopBar
         transportKind={transportKind}
         onTransportKindChange={setTransportKind}
+        wifiHost={wifiHost}
+        onWifiHostChange={setWifiHost}
+        wifiPort={wifiPort}
+        onWifiPortChange={setWifiPort}
         simProfile={simProfile}
         onSimProfileChange={setSimProfile}
         connected={connected}
@@ -468,11 +559,12 @@ export default function App() {
         adapterInfo={adapterInfo}
         batteryVoltage={batteryVoltage}
         onRefreshVoltage={handleRefreshVoltage}
+        onOpenBatteryTest={() => setBatteryTestOpen(true)}
         backupCount={backups.length}
         onOpenBackups={() => setBackupsOpen(true)}
         canGenerateReport={scannedModuleCount > 0}
         generatingReport={generatingReport}
-        onGenerateReport={handleGenerateReport}
+        onGenerateReport={handleOpenReportModal}
       />
 
       {connectionError && (
@@ -533,6 +625,15 @@ export default function App() {
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Rutinas Especiales
+                <span
+                  className={`rounded px-1.5 py-0.2 font-mono text-[10px] ${
+                    mainTab === 'wizards'
+                      ? 'bg-slate-950/20 text-slate-950'
+                      : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  {ecuRoutineCount}
+                </span>
               </button>
               <button
                 onClick={() => setMainTab('console')}
@@ -619,6 +720,9 @@ export default function App() {
 
           {mainTab === 'wizards' && (
             <WizardsPanel
+              selectedEcu={selectedEcu}
+              modelCode={detectedVehicle?.detectedModelCode ?? selectedModel}
+              hardwareHint={detectedVehicle?.ecmPartNumber ?? undefined}
               uds={udsRef.current}
               backupManager={backupManagerRef.current}
               connected={connected}
@@ -650,7 +754,36 @@ export default function App() {
         onClose={() => setBackupsOpen(false)}
         backups={backups}
         storage={storageRef.current}
+        uds={udsRef.current}
+        backupManager={backupManagerRef.current}
+        connected={connected}
+        onBackupsChanged={refreshBackups}
         onInspectHex={handleInspectHex}
+      />
+
+      <BatteryTestModal
+        open={batteryTestOpen}
+        onClose={() => setBatteryTestOpen(false)}
+        driver={driverRef.current}
+        connected={connected}
+        busBusy={scanningBus}
+        onVoltageSample={setBatteryVoltage}
+      />
+
+      <ReportModal
+        open={reportModalOpen}
+        onClose={() => setReportModalOpen(false)}
+        vin={currentVinKey === 'NO_VIN' ? '' : currentVinKey}
+        modelLabel={
+          detectedVehicle?.detectedModelName ??
+          RENAULT_DACIA_DB.supportedVehicles.find((v) => v.code === selectedModel)?.name ??
+          selectedModel
+        }
+        preScan={preScan}
+        generating={generatingReport}
+        onSavePreScan={handleSavePreScan}
+        onClearPreScan={handleClearPreScan}
+        onGenerate={handleGenerateReport}
       />
     </div>
   );

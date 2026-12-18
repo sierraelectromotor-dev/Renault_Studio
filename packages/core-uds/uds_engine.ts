@@ -1090,6 +1090,109 @@ export class UdsEngine {
     }
   }
 
+  /**
+   * Reads DTC Freeze Frame / Snapshot (19 04 <DTC3B> FF) and Extended Data (19 06 <DTC3B> FF),
+   * falling back to OBD-II Mode 02 if UDS 19 04 is not supported by the ECU.
+   */
+  async readDtcContext(dtcRawHex6: string): Promise<DtcContextReport> {
+    const dtcHex = dtcRawHex6.replace(/[^0-9A-Fa-f]/g, '').toUpperCase().slice(0, 6).padStart(6, '0');
+    const fields: DtcFreezeFrameField[] = [];
+    let snapshotRawHex: string | null = null;
+    let extendedDataRawHex: string | null = null;
+    let source: DtcContextReport['source'] = 'none';
+    let occurrenceCounter: number | undefined;
+    let agingCounter: number | undefined;
+
+    // 1. UDS 19 04 <DTC:3B> FF (reportDTCSnapshotRecordByDTCNumber)
+    try {
+      const resp = await this.sendService(`1904${dtcHex}FF`, 4000, 1);
+      // 59 04 <DTC:3B> <Status:1B> [<RecNum:1B> <NumDids:1B> (<DID:2B> <Data...>)...]
+      if (resp.startsWith('5904') && resp.length > 12) {
+        snapshotRawHex = resp;
+        source = 'uds_1904';
+        let cursor = 16; // skip 5904 (4) + DTC (6) + status (2) + recNum (2) + numDids (2)
+        if (resp.length >= 16) {
+          const numDids = parseInt(resp.slice(14, 16), 16);
+          for (let i = 0; i < numDids && cursor + 4 <= resp.length; i++) {
+            const did = resp.slice(cursor, cursor + 4);
+            cursor += 4;
+            const dec = SNAPSHOT_DID_DECODERS[did];
+            if (!dec || cursor + dec.bytes * 2 > resp.length) {
+              break;
+            }
+            const dataHex = resp.slice(cursor, cursor + dec.bytes * 2);
+            cursor += dec.bytes * 2;
+            fields.push({ did, label: dec.label, value: dec.decode(dataHex), rawHex: dataHex });
+          }
+        }
+      }
+    } catch {
+      // ECU may not support 19 04 or no snapshot stored
+    }
+
+    // 2. UDS 19 06 <DTC:3B> FF (reportDTCExtDataRecordByDTCNumber)
+    try {
+      const resp = await this.sendService(`1906${dtcHex}FF`, 3500, 1);
+      // 59 06 <DTC:3B> <Status:1B> [<RecNum:1B> <Data...>]
+      if (resp.startsWith('5906') && resp.length > 12) {
+        extendedDataRawHex = resp;
+        if (source === 'none') source = 'uds_1906';
+        // Common ISO/Renault ext record: 5906 <DTC6> <ST2> <recNum2> <occ2> <aging2>
+        if (resp.length >= 16) {
+          occurrenceCounter = parseInt(resp.slice(14, 16), 16);
+          fields.push({
+            did: 'EXT01',
+            label: 'Contador de Ocurrencias',
+            value: `${occurrenceCounter} vez/veces`,
+            rawHex: resp.slice(14, 16),
+          });
+        }
+        if (resp.length >= 18) {
+          agingCounter = parseInt(resp.slice(16, 18), 16);
+          fields.push({
+            did: 'EXT02',
+            label: 'Contador de Envejecimiento (Aging)',
+            value: `${agingCounter}`,
+            rawHex: resp.slice(16, 18),
+          });
+        }
+      }
+    } catch {
+      // Ignore if not supported
+    }
+
+    // 3. Fallback: OBD-II Mode 02 Freeze Frame (for ECM 7E0 if UDS 19 04 unavailable)
+    if (fields.length === 0 && this.activeEcu.txId === '7E0') {
+      const obdProbes: Array<{ cmd: string; label: string; did: string; decode: (h: string) => string }> = [
+        { cmd: '020C00', label: 'Régimen Motor (OBD M02)', did: 'M02_0C', decode: (h) => `${Math.round(parseInt(h.slice(6, 10), 16) / 4)} RPM` },
+        { cmd: '020500', label: 'Temp. Refrigerante (OBD M02)', did: 'M02_05', decode: (h) => `${parseInt(h.slice(6, 8), 16) - 40} °C` },
+        { cmd: '020D00', label: 'Velocidad (OBD M02)', did: 'M02_0D', decode: (h) => `${parseInt(h.slice(6, 8), 16)} km/h` },
+        { cmd: '022300', label: 'Presión Riel (OBD M02)', did: 'M02_23', decode: (h) => `${Math.round(parseInt(h.slice(6, 10), 16) * 0.1)} bar` },
+      ];
+      for (const p of obdProbes) {
+        try {
+          const r = await this.sendService(p.cmd, 2000, 0);
+          if (r.length >= 8) {
+            source = 'obd_mode02';
+            fields.push({ did: p.did, label: p.label, value: p.decode(r), rawHex: r.slice(6) });
+          }
+        } catch {
+          // Ignore unsupported PID
+        }
+      }
+    }
+
+    return {
+      dtcRawHex: dtcHex,
+      snapshotRawHex,
+      extendedDataRawHex,
+      source,
+      fields,
+      occurrenceCounter,
+      agingCounter,
+    };
+  }
+
   /** Starts periodic TesterPresent (3E 00) keep-alive so extended/supplier sessions don't time out */
   startKeepAlive(intervalMs = 2000): void {
     this.stopKeepAlive();
@@ -1107,3 +1210,72 @@ export class UdsEngine {
     }
   }
 }
+
+export interface DtcFreezeFrameField {
+  did: string;
+  label: string;
+  value: string;
+  rawHex: string;
+}
+
+export interface DtcContextReport {
+  dtcRawHex: string;
+  snapshotRawHex: string | null;
+  extendedDataRawHex: string | null;
+  source: 'uds_1904' | 'uds_1906' | 'obd_mode02' | 'none';
+  fields: DtcFreezeFrameField[];
+  occurrenceCounter?: number;
+  agingCounter?: number;
+}
+
+/** Well-known Renault / OBD-II snapshot DID decoders for ISO 14229 0x19 0x04 Freeze Frames */
+const SNAPSHOT_DID_DECODERS: Record<
+  string,
+  { label: string; bytes: number; decode: (hex: string) => string }
+> = {
+  F405: { label: 'Temp. Refrigerante (OBD)', bytes: 1, decode: (h) => `${parseInt(h, 16) - 40} °C` },
+  EF05: { label: 'Temp. Refrigerante (OBD)', bytes: 1, decode: (h) => `${parseInt(h, 16) - 40} °C` },
+  '2001': {
+    label: 'Temp. Refrigerante Motor',
+    bytes: 2,
+    decode: (h) => `${(parseInt(h, 16) * 0.1 - 273).toFixed(1)} °C`,
+  },
+  F40C: {
+    label: 'Régimen Motor (RPM)',
+    bytes: 2,
+    decode: (h) => `${Math.round(parseInt(h, 16) / 4)} RPM`,
+  },
+  '2002': {
+    label: 'Régimen Motor (RPM)',
+    bytes: 2,
+    decode: (h) => `${Math.round(parseInt(h, 16) * 0.125)} RPM`,
+  },
+  F40D: { label: 'Velocidad Vehículo', bytes: 1, decode: (h) => `${parseInt(h, 16)} km/h` },
+  '2003': {
+    label: 'Velocidad Vehículo',
+    bytes: 2,
+    decode: (h) => `${(parseInt(h, 16) * 0.01).toFixed(0)} km/h`,
+  },
+  F442: {
+    label: 'Voltaje Batería',
+    bytes: 2,
+    decode: (h) => `${(parseInt(h, 16) / 1000).toFixed(2)} V`,
+  },
+  '2005': {
+    label: 'Voltaje Batería',
+    bytes: 1,
+    decode: (h) => `${(parseInt(h, 16) * 0.1).toFixed(1)} V`,
+  },
+  F423: {
+    label: 'Presión Riel Common Rail',
+    bytes: 2,
+    decode: (h) => `${Math.round(parseInt(h, 16) * 0.1)} bar`,
+  },
+  '2006': { label: 'Kilometraje Vehículo', bytes: 3, decode: (h) => `${parseInt(h, 16).toLocaleString()} km` },
+  F431: { label: 'Distancia desde último borrado', bytes: 2, decode: (h) => `${parseInt(h, 16)} km` },
+  '242C': {
+    label: 'Masa Hollín DPF (CSF)',
+    bytes: 2,
+    decode: (h) => `${(parseInt(h, 16) * 0.01).toFixed(1)} g`,
+  },
+};

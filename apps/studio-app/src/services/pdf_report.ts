@@ -10,6 +10,79 @@ import {
 } from '@renault-studio/core-uds';
 import type { EcuScanStatus } from '../components/EcuTree';
 
+export interface ScanSnapshotDtc {
+  ecuId: string;
+  ecuName: string;
+  txId: string;
+  code: string;
+  ftbHex: string;
+  stateLabel: string;
+}
+
+export interface ScanSnapshotRecord {
+  vin: string;
+  createdAtIso: string;
+  modelLabel: string;
+  dtcs: ScanSnapshotDtc[];
+}
+
+const PRESCAN_PREFIX = 'renault_studio_prescan_v1_';
+
+export function buildScanSnapshot(
+  vin: string,
+  modelLabel: string,
+  ecus: EcuDefinition[],
+  scanMap: Record<string, EcuScanStatus>
+): ScanSnapshotRecord {
+  const dtcs: ScanSnapshotDtc[] = [];
+  for (const ecu of ecus) {
+    const st = scanMap[ecu.id];
+    if (!st?.online || !st.dtcs) continue;
+    for (const d of st.dtcs) {
+      dtcs.push({
+        ecuId: ecu.id,
+        ecuName: ecu.displayName,
+        txId: ecu.txId,
+        code: d.code,
+        ftbHex: d.ftbHex,
+        stateLabel: d.stateLabel,
+      });
+    }
+  }
+  return {
+    vin: vin.trim().toUpperCase() || 'NO_VIN',
+    createdAtIso: new Date().toISOString(),
+    modelLabel,
+    dtcs,
+  };
+}
+
+export function savePreScanSnapshot(snapshot: ScanSnapshotRecord): void {
+  try {
+    localStorage.setItem(`${PRESCAN_PREFIX}${snapshot.vin}`, JSON.stringify(snapshot));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadPreScanSnapshot(vin: string): ScanSnapshotRecord | null {
+  try {
+    const key = `${PRESCAN_PREFIX}${vin.trim().toUpperCase() || 'NO_VIN'}`;
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as ScanSnapshotRecord) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPreScanSnapshot(vin: string): void {
+  try {
+    localStorage.removeItem(`${PRESCAN_PREFIX}${vin.trim().toUpperCase() || 'NO_VIN'}`);
+  } catch {
+    // ignore
+  }
+}
+
 export interface DiagnosticReportInput {
   ecus: EcuDefinition[];
   scanMap: Record<string, EcuScanStatus>;
@@ -19,6 +92,10 @@ export interface DiagnosticReportInput {
   adapterInfo: AdapterInfo | null;
   batteryVoltage: number | null;
   dtcDictionary: Record<string, string>;
+  workshopName?: string;
+  mileageKm?: string;
+  technicianNotes?: string;
+  preScanSnapshot?: ScanSnapshotRecord | null;
 }
 
 function sanitizeFilePart(raw: string): string {
@@ -43,6 +120,10 @@ export function generateDiagnosticPdfReport(input: DiagnosticReportInput): strin
     adapterInfo,
     batteryVoltage,
     dtcDictionary,
+    workshopName,
+    mileageKm,
+    technicianNotes,
+    preScanSnapshot,
   } = input;
 
   const scannedEntries = ecus
@@ -87,7 +168,8 @@ export function generateDiagnosticPdfReport(input: DiagnosticReportInput): strin
   doc.setTextColor(239, 223, 0);
   doc.setFontSize(9.5);
   doc.setFont('helvetica', 'normal');
-  doc.text('By Sierra Electromotor  ·  Informe de Diagnostico Electronico', 14, 20);
+  const brandSubtitle = workshopName?.trim() || 'Sierra Electromotor';
+  doc.text(`By ${brandSubtitle}  ·  Informe de Diagnostico Electronico`, 14, 20);
 
   doc.setTextColor(203, 213, 225);
   doc.setFontSize(8.5);
@@ -135,13 +217,16 @@ export function generateDiagnosticPdfReport(input: DiagnosticReportInput): strin
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(15, 23, 42);
   doc.text('PROTOCOLO:', 118, y + 6.5);
-  doc.text('REF. ECM:', 118, y + 12.5);
+  doc.text('REF. ECM / KM:', 118, y + 12.5);
   doc.text('TOTAL FALLAS:', 118, y + 18.5);
 
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(30, 41, 59);
   doc.text(protocolText, 145, y + 6.5);
-  doc.text(detectedVehicle?.ecmPartNumber ?? 'N/A', 145, y + 12.5);
+  const refKm = [detectedVehicle?.ecmPartNumber ?? 'N/A', mileageKm?.trim() ? `${mileageKm.trim()} km` : null]
+    .filter(Boolean)
+    .join(' · ');
+  doc.text(refKm, 145, y + 12.5);
   doc.setFont('helvetica', 'bold');
   doc.text(`${totalDtcs}`, 145, y + 18.5);
 
@@ -291,6 +376,95 @@ export function generateDiagnosticPdfReport(input: DiagnosticReportInput): strin
         ((doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? y + 18) +
         7;
     }
+  }
+
+  // 5b. Optional Pre-Scan vs Post-Scan Comparison
+  if (preScanSnapshot) {
+    if (faultyModules.length === 0) {
+      y += 18;
+    }
+    if (y > pageHeight - 45) {
+      doc.addPage();
+      y = 18;
+    }
+    doc.setTextColor(15, 23, 42);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    const preDate = new Date(preScanSnapshot.createdAtIso).toLocaleString('es-CO');
+    doc.text(`3. Comparativa Pre-Scan vs Post-Scan (Pre: ${preDate})`, 14, y);
+    y += 3;
+
+    const currentFlat: ScanSnapshotDtc[] = [];
+    for (const { ecu, dtcs } of scannedEntries) {
+      for (const d of dtcs) {
+        currentFlat.push({
+          ecuId: ecu.id,
+          ecuName: ecu.displayName,
+          txId: ecu.txId,
+          code: d.code,
+          ftbHex: d.ftbHex,
+          stateLabel: d.stateLabel,
+        });
+      }
+    }
+    const keyOf = (d: ScanSnapshotDtc) => `${d.txId}|${d.code}-${d.ftbHex}`;
+    const preMap = new Map(preScanSnapshot.dtcs.map((d) => [keyOf(d), d]));
+    const curMap = new Map(currentFlat.map((d) => [keyOf(d), d]));
+    const allKeys = Array.from(new Set([...preMap.keys(), ...curMap.keys()]));
+
+    const diffBody =
+      allKeys.length === 0
+        ? [['-', '-', 'Sin DTCs en Pre-Scan ni Post-Scan', 'OK']]
+        : allKeys.map((k) => {
+            const pre = preMap.get(k);
+            const cur = curMap.get(k);
+            const ref = cur ?? pre!;
+            const verdict = pre && !cur ? 'RESUELTO' : !pre && cur ? 'NUEVO' : 'PERSISTENTE';
+            return [
+              `${ref.code}-${ref.ftbHex}`,
+              `${ref.ecuName} (${ref.txId})`,
+              `${pre ? pre.stateLabel : '—'} -> ${cur ? cur.stateLabel : '—'}`,
+              verdict,
+            ];
+          });
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 14, right: 14 },
+      head: [['Codigo', 'Modulo', 'Pre -> Post', 'Resultado']],
+      body: diffBody,
+      styles: { fontSize: 8.2, cellPadding: 2.2, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [14, 20, 32], textColor: [255, 255, 255], fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
+      didParseCell: (data) => {
+        if (data.section === 'body' && data.column.index === 3) {
+          const v = String(data.cell.raw ?? '');
+          if (v === 'RESUELTO' || v === 'OK') data.cell.styles.textColor = [21, 128, 61];
+          else if (v === 'PERSISTENTE') data.cell.styles.textColor = [180, 83, 9];
+          else if (v === 'NUEVO') data.cell.styles.textColor = [185, 28, 28];
+          data.cell.styles.fontStyle = 'bold';
+        }
+      },
+    });
+    y = ((doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? y + 18) + 6;
+  }
+
+  // 5c. Optional Technician Notes
+  if (technicianNotes?.trim()) {
+    if (y > pageHeight - 32) {
+      doc.addPage();
+      y = 18;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text('Observaciones del Tecnico:', 14, y);
+    y += 4.5;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(51, 65, 85);
+    const wrapped = doc.splitTextToSize(technicianNotes.trim(), pageWidth - 28);
+    doc.text(wrapped, 14, y);
   }
 
   // 6. Footer on every page

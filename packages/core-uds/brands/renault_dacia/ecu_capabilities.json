@@ -1,0 +1,56 @@
+{
+  "schema": "renault-studio-ecu-capabilities/1.0",
+  "description": "Base de datos declarativa que define qué rutinas especiales (wizards) corresponden a cada módulo/ECU y familia.",
+  "routines": [
+    {
+      "id": "injectors_dpf",
+      "label": "Inyectores & DPF",
+      "shortDescription": "Codificación de códigos IMA/C2I (EDC17/EDC16/SID) y regeneración forzada de DPF (31 0D).",
+      "txIds": ["7E0"],
+      "fuelTypes": ["diesel", "any"],
+      "requiresBackup": true,
+      "category": "Powertrain"
+    },
+    {
+      "id": "edc17_maintenance",
+      "label": "Mantenimiento & Resets EDC17",
+      "shortDescription": "Reset de aceite, DPF, EGR, mariposa, MAF, rueda fónica y pruebas 0x31 (riel, Run-Up, ralentí).",
+      "txIds": ["7E0"],
+      "fuelTypes": ["diesel", "any"],
+      "requiresBackup": true,
+      "category": "Powertrain"
+    },
+    {
+      "id": "eps",
+      "label": "EPS / DAE",
+      "shortDescription": "Virginización de dirección asistida eléctrica y borrado de código inmovilizador.",
+      "txIds": ["742"],
+      "requiresBackup": true,
+      "category": "Chassis & Safety"
+    },
+    {
+      "id": "airbag",
+      "label": "Airbag SRS",
+      "shortDescription": "Limpieza de Crash Data, desbloqueo de módulo post-impacto y borrado de DTCs SRS.",
+      "txIds": ["752"],
+      "requiresBackup": true,
+      "category": "Chassis & Safety"
+    },
+    {
+      "id": "uch_keys",
+      "label": "UCH / Llaves",
+      "shortDescription": "Lectura de ISK/PIN y asistente guiado de aprendizaje de llaves/transponder.",
+      "txIds": ["745"],
+      "requiresBackup": true,
+      "category": "Body & Immo"
+    },
+    {
+      "id": "cluster_uch",
+      "label": "Codificación ON/OFF",
+      "shortDescription": "Activación visual de funciones de confort en Cuadro de Instrumentos (TdB) y UCH.",
+      "txIds": ["743", "745"],
+      "requiresBackup": true,
+      "category": "Configuration"
+    }
+  ]
+}

@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronRight,
   ClipboardList,
   Flame,
   Info,
@@ -13,6 +14,7 @@ import {
   ShieldAlert,
   Square,
   Sliders,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -28,6 +30,7 @@ import {
   type Kwp30RangeProbeResult,
   type UdsEngine,
 } from '@renault-studio/core-uds';
+import { LiveMiniMonitor, type MiniMonitorPreset } from './LiveMiniMonitor';
 
 interface ActuatorsPanelProps {
   ecu: EcuDefinition;
@@ -62,6 +65,10 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
 }) => {
   const [selectedCategory, setSelectedCategory] = React.useState<'ALL' | ActuatorCategory>('ALL');
   const [searchTerm, setSearchTerm] = React.useState('');
+  const [includeGenericFallback, setIncludeGenericFallback] = React.useState(false);
+  const [activeModal, setActiveModal] = React.useState<
+    { kind: 'injectors' } | { kind: 'actuator'; actuatorId: string } | null
+  >(null);
   const [runningActuator, setRunningActuator] = React.useState<ActuatorDefinition | null>(null);
   const [busyActuatorId, setBusyActuatorId] = React.useState<string | null>(null);
   const [resultsMap, setResultsMap] = React.useState<Record<string, ActuatorExecutionResult>>({});
@@ -84,10 +91,14 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
 
   const isTcm = ecu.txId.trim().toUpperCase() === '7E1';
   const isJr710eTcm = isTcm && isNissanPlatformTcm(vehicleContext);
+  const hasDdtActuators = (ddtDb?.actuators?.length ?? 0) > 0;
 
   const actuators = React.useMemo(
-    () => getActuatorsForEcu(ecu.txId, ddtDb?.actuators, vehicleContext),
-    [ecu.txId, ddtDb?.actuators, vehicleContext]
+    () =>
+      getActuatorsForEcu(ecu.txId, ddtDb?.actuators, vehicleContext, {
+        strictDdtOnly: hasDdtActuators && !includeGenericFallback,
+      }),
+    [ecu.txId, ddtDb?.actuators, vehicleContext, hasDdtActuators, includeGenericFallback]
   );
 
   const cylinderActuators = React.useMemo(
@@ -98,15 +109,34 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
     [actuators]
   );
 
+  const nonCylinderActuators = React.useMemo(
+    () => actuators.filter((a) => typeof a.cylinderNumber !== 'number'),
+    [actuators]
+  );
+
   const categories = React.useMemo(() => {
     const set = new Set<ActuatorCategory>();
-    for (const a of actuators) set.add(a.category);
+    if (cylinderActuators.length > 0) set.add('Inyectores');
+    for (const a of nonCylinderActuators) set.add(a.category);
     return Array.from(set);
-  }, [actuators]);
+  }, [cylinderActuators.length, nonCylinderActuators]);
+
+  const showInjectorsOption = React.useMemo(() => {
+    if (cylinderActuators.length === 0) return false;
+    if (selectedCategory !== 'ALL' && selectedCategory !== 'Inyectores') return false;
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      'corte individual de inyectores cilindros'.includes(q) ||
+      cylinderActuators.some(
+        (c) => c.name.toLowerCase().includes(q) || c.startHex.toLowerCase().includes(q)
+      )
+    );
+  }, [cylinderActuators, searchTerm, selectedCategory]);
 
   const filteredActuators = React.useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return actuators.filter((a) => {
+    return nonCylinderActuators.filter((a) => {
       if (selectedCategory !== 'ALL' && a.category !== selectedCategory) return false;
       if (!q) return true;
       return (
@@ -116,7 +146,13 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
         a.startHex.toLowerCase().includes(q)
       );
     });
-  }, [actuators, selectedCategory, searchTerm]);
+  }, [nonCylinderActuators, selectedCategory, searchTerm]);
+
+  const totalMenuOptions = nonCylinderActuators.length + (cylinderActuators.length > 0 ? 1 : 0);
+  const modalActuator =
+    activeModal?.kind === 'actuator'
+      ? actuators.find((a) => a.id === activeModal.actuatorId) ?? null
+      : null;
 
   const clearPollTimer = React.useCallback(() => {
     if (pollTimerRef.current) {
@@ -129,6 +165,8 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
   React.useEffect(() => {
     setSelectedCategory('ALL');
     setSearchTerm('');
+    setIncludeGenericFallback(false);
+    setActiveModal(null);
     setErrorMsg(null);
     setProbe30Results(null);
     return () => {
@@ -360,9 +398,20 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-slate-400">
-                {actuators.length} actuadores filtrados para este vehículo (Servicio 0x30 / 0x31 · Sesión automática 10 C0 + TesterPresent)
-              </p>
+              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                <span>
+                  {totalMenuOptions} {totalMenuOptions === 1 ? 'opción' : 'opciones'} · selecciona una para abrir su control
+                </span>
+                {hasDdtActuators && !includeGenericFallback ? (
+                  <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                    Solo XML exacto ({ddtDb?.targetName})
+                  </span>
+                ) : (
+                  <span className="rounded bg-slate-800 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                    {hasDdtActuators ? 'XML + respaldo genérico' : 'Catálogo base ECU'}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
@@ -447,89 +496,7 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
         )}
       </div>
 
-      {/* Dedicated Injector Cut-Off Bar (Cylinders 1..4) for Engine ECMs */}
-      {cylinderActuators.length > 0 && (
-        <div className="rounded-xl border border-renault-gold/35 bg-renault-panel p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Flame className="h-4 w-4 text-renault-gold" />
-              <h4 className="text-xs font-bold uppercase tracking-wider text-white">
-                Corte Individual de Inyectores (Cilindros 1–4)
-              </h4>
-            </div>
-            <span className="text-[11px] text-slate-400">
-              Pulsa un cilindro para desactivarlo/probarlo; al elegir otro se restaura el anterior automáticamente.
-            </span>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            {cylinderActuators.map((cyl) => {
-              const isRunning = runningActuator?.id === cyl.id;
-              const isBusy = busyActuatorId === cyl.id;
-              const res = resultsMap[cyl.id];
-
-              return (
-                <div
-                  key={cyl.id}
-                  className={`rounded-xl border p-3 transition flex flex-col justify-between gap-2.5 ${
-                    isRunning
-                      ? 'border-rose-500/60 bg-rose-500/10'
-                      : 'border-renault-border bg-renault-card/70'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white">
-                      Cilindro {cyl.cylinderNumber}
-                    </span>
-                    <span className="font-mono text-[10px] text-slate-400">{cyl.startHex}</span>
-                  </div>
-
-                  <div className="min-h-[20px]">
-                    {isRunning ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
-                        <Activity className="h-3 w-3 animate-pulse" />
-                        CORTADO / EN PRUEBA
-                      </span>
-                    ) : res ? (
-                      renderStatusBadge(res, false)
-                    ) : (
-                      <span className="text-[10px] text-emerald-300/80">Inyección normal</span>
-                    )}
-                  </div>
-
-                  {!isRunning ? (
-                    <button
-                      type="button"
-                      onClick={() => handleStartActuator(cyl)}
-                      disabled={disabled}
-                      className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-renault-gold px-2.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-yellow-300 transition disabled:opacity-40"
-                    >
-                      {isBusy ? (
-                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Zap className="h-3.5 w-3.5" />
-                      )}
-                      Apagar / Probar
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => handleStopActuator(cyl)}
-                      disabled={isBusy}
-                      className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/30 transition"
-                    >
-                      <Square className="h-3 w-3 fill-current" />
-                      Restaurar
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* Full Actuator List for Current Module */}
+      {/* Clean Actuator Option Menu (clicking any option opens its dedicated Modal) */}
       <div className="rounded-xl border border-renault-border bg-renault-panel overflow-hidden">
         <div className="border-b border-renault-border bg-renault-card/50 p-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -542,7 +509,7 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
                   : 'bg-slate-800/80 text-slate-300 hover:text-white'
               }`}
             >
-              Todos ({actuators.length})
+              Todos ({totalMenuOptions})
             </button>
             {categories.map((cat) => (
               <button
@@ -560,15 +527,28 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
             ))}
           </div>
 
-          <div className="relative w-full sm:w-56">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Buscar actuador (EGR, FAN...)"
-              className="w-full rounded-lg border border-renault-border bg-renault-slate pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-renault-gold focus:outline-none"
-            />
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            {hasDdtActuators && (
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeGenericFallback}
+                  onChange={(e) => setIncludeGenericFallback(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-500 bg-slate-800 accent-renault-gold"
+                />
+                Incluir genéricos
+              </label>
+            )}
+            <div className="relative flex-1 sm:w-56">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Buscar prueba (EGR, FAN, inyector...)"
+                className="w-full rounded-lg border border-renault-border bg-renault-slate pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-renault-gold focus:outline-none"
+              />
+            </div>
           </div>
         </div>
 
@@ -577,123 +557,353 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
             <p className="py-8 text-center text-xs text-slate-500">
               Conecte la interfaz OBD2 para ejecutar pruebas de actuación en este módulo.
             </p>
-          ) : filteredActuators.length === 0 ? (
+          ) : !showInjectorsOption && filteredActuators.length === 0 ? (
             <p className="py-8 text-center text-xs text-slate-500">
-              {actuators.length === 0
-                ? 'No hay pruebas de actuación predefinidas para este módulo. Si existe un archivo DDT2000 emparejado con Output Control (0x30), aparecerán aquí automáticamente.'
-                : 'Ningún actuador coincide con el filtro actual.'}
+              {totalMenuOptions === 0
+                ? 'No hay pruebas de actuación definidas para este módulo.'
+                : 'Ninguna prueba coincide con el filtro actual.'}
             </p>
           ) : (
-            <div className="grid gap-2.5 md:grid-cols-2">
-              {filteredActuators.map((act) => {
-                const isRunning = runningActuator?.id === act.id;
-                const isBusy = busyActuatorId === act.id;
-                const res = resultsMap[act.id];
-
+            <div className="grid gap-2 md:grid-cols-2">
+              {/* Single grouped option for Cylinder Cut-Off (opens 4-cylinder modal on click) */}
+              {showInjectorsOption && (() => {
+                const activeCyl = cylinderActuators.find((c) => runningActuator?.id === c.id);
                 return (
-                  <div
-                    key={act.id}
-                    className={`rounded-xl border p-3 transition flex flex-col justify-between gap-2.5 ${
-                      isRunning
-                        ? 'border-amber-500/50 bg-amber-500/10'
-                        : 'border-renault-border bg-renault-card/45 hover:border-slate-600'
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setActiveModal({ kind: 'injectors' });
+                    }}
+                    className={`w-full text-left rounded-xl border px-3.5 py-3 transition flex items-center justify-between gap-3 ${
+                      activeCyl
+                        ? 'border-rose-500/60 bg-rose-500/10'
+                        : 'border-renault-border bg-renault-card/55 hover:border-renault-gold/60 hover:bg-renault-card'
                     }`}
                   >
-                    <div className="space-y-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-white leading-snug">
-                            {act.name}
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-amber-300/90">
-                              {act.startHex}
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-renault-gold/15 border border-renault-gold/30 text-renault-gold">
+                        <Flame className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white">
+                          Corte Individual de Inyectores (Cilindros 1–{cylinderActuators.length})
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                          <span>Inyectores</span>
+                          <span>·</span>
+                          <span>Motor en ralentí</span>
+                          {activeCyl && (
+                            <span className="rounded bg-rose-500/25 px-1.5 py-0.5 font-bold text-rose-200 animate-pulse">
+                              Cil. {activeCyl.cylinderNumber} CORTADO
                             </span>
-                            <span>{PRECONDITION_LABELS[act.precondition]}</span>
-                            {act.source === 'ddt2000' && (
-                              <span className="rounded bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
-                                DDT2000
-                              </span>
-                            )}
-                          </div>
+                          )}
                         </div>
                       </div>
-
-                      {act.description && (
-                        <p className="text-[11px] text-slate-400 leading-snug">{act.description}</p>
-                      )}
-
-                      {act.conditionNote && (
-                        <div className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/70 px-2 py-1.5 text-[10px] text-slate-200 leading-snug">
-                          <ClipboardList className="h-3.5 w-3.5 text-sky-400 shrink-0 mt-0.5" />
-                          <span>
-                            <strong className="text-sky-300">Condiciones:</strong> {act.conditionNote}
-                          </span>
-                        </div>
-                      )}
-
-                      {act.cautionNote && (
-                        <div className="mt-1 flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-200 leading-snug">
-                          <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
-                          <span>{act.cautionNote}</span>
-                        </div>
-                      )}
                     </div>
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  </button>
+                );
+              })()}
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-renault-border/50">
-                      <div className="min-h-[20px] flex items-center">
-                        {renderStatusBadge(res, isRunning)}
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        {!isRunning ? (
-                          <button
-                            type="button"
-                            onClick={() => handleStartActuator(act)}
-                            disabled={disabled}
-                            className="inline-flex items-center gap-1 rounded-lg bg-renault-gold px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-yellow-300 transition disabled:opacity-40"
-                          >
-                            {isBusy ? (
-                              <RefreshCw className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Play className="h-3 w-3 fill-current" />
-                            )}
-                            {act.protocol === 'routine_31' ? 'Ejecutar' : 'Activar'}
-                          </button>
-                        ) : (
-                          <>
-                            {act.statusHex && (
-                              <button
-                                type="button"
-                                onClick={() => handlePollStatus(act)}
-                                disabled={isBusy}
-                                title="Consultar estado actual del actuador"
-                                className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:border-renault-gold/60 disabled:opacity-40"
-                              >
-                                <RefreshCw className={`h-3 w-3 ${isBusy ? 'animate-spin' : ''}`} />
-                                Estado
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => handleStopActuator(act)}
-                              disabled={isBusy}
-                              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-bold text-rose-200 hover:bg-rose-500/30 transition"
-                            >
-                              <Square className="h-3 w-3 fill-current" />
-                              Detener
-                            </button>
-                          </>
+              {/* Individual actuator option buttons */}
+              {filteredActuators.map((act) => {
+                const isRunning = runningActuator?.id === act.id;
+                const res = resultsMap[act.id];
+                return (
+                  <button
+                    key={act.id}
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setActiveModal({ kind: 'actuator', actuatorId: act.id });
+                    }}
+                    className={`w-full text-left rounded-xl border px-3.5 py-3 transition flex items-center justify-between gap-3 ${
+                      isRunning
+                        ? 'border-amber-500/60 bg-amber-500/10'
+                        : 'border-renault-border bg-renault-card/45 hover:border-renault-gold/60 hover:bg-renault-card'
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-bold text-white truncate">{act.name}</div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-amber-300/90">
+                          {act.startHex}
+                        </span>
+                        <span>{act.category}</span>
+                        <span>· {PRECONDITION_LABELS[act.precondition]}</span>
+                        {act.source === 'ddt2000' && (
+                          <span className="rounded bg-sky-500/15 border border-sky-500/30 px-1 py-0.2 text-[9px] font-semibold text-sky-300">
+                            DDT
+                          </span>
                         )}
                       </div>
+                      {(isRunning || res) && (
+                        <div className="pt-1">{renderStatusBadge(res, isRunning)}</div>
+                      )}
                     </div>
-                  </div>
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  </button>
                 );
               })}
             </div>
           )}
         </div>
       </div>
+
+      {/* Dedicated Modal for Selected Actuator / Cylinder Cut-Off */}
+      {activeModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="flex max-h-[88vh] w-full max-w-2xl flex-col rounded-2xl border border-renault-border bg-renault-panel shadow-2xl overflow-hidden">
+            {/* Modal Header */}
+            <div className="flex items-start justify-between gap-3 border-b border-renault-border bg-renault-card px-5 py-3.5">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-white">
+                    {activeModal.kind === 'injectors'
+                      ? `Corte Individual de Inyectores (Cilindros 1–${cylinderActuators.length})`
+                      : modalActuator?.name ?? 'Prueba de Actuación'}
+                  </h3>
+                  {activeModal.kind === 'actuator' && modalActuator && (
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                      {modalActuator.startHex}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  {ecu.displayName} (TX {ecu.txId}) ·{' '}
+                  {activeModal.kind === 'injectors'
+                    ? 'Motor en ralentí'
+                    : modalActuator
+                    ? PRECONDITION_LABELS[modalActuator.precondition]
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const active = runningActuatorRef.current;
+                  const belongsHere =
+                    active &&
+                    (activeModal.kind === 'injectors'
+                      ? typeof active.cylinderNumber === 'number'
+                      : active.id === activeModal.actuatorId);
+                  if (belongsHere && active) {
+                    await handleStopActuator(active);
+                  }
+                  setActiveModal(null);
+                }}
+                title="Cerrar (detiene automáticamente el actuador si está activo)"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {errorMsg && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                  {errorMsg}
+                </div>
+              )}
+
+              {ecu.txId.toUpperCase() === '7E0' && (() => {
+                let preset: MiniMonitorPreset = 'general';
+                if (activeModal.kind === 'injectors') {
+                  preset = 'injectors';
+                } else if (modalActuator) {
+                  const n = `${modalActuator.name} ${modalActuator.category}`.toLowerCase();
+                  if (/caudal|vcv|imv|mprop|meun|dosificad|bomba|riel|rail|pcv|regulador de presi/.test(n)) {
+                    preset = 'fuel_regulator';
+                  } else if (/dpf|fap|holl|escape|5\.?[oº]/.test(n)) {
+                    preset = 'dpf_fuel';
+                  } else if (/egr|turbo|boost|admisi|mariposa|maf|map/.test(n)) {
+                    preset = 'egr_turbo';
+                  } else if (/inyect|cilind/.test(n)) {
+                    preset = 'injectors';
+                  }
+                }
+                return (
+                  <LiveMiniMonitor
+                    uds={uds}
+                    connected={connected}
+                    active={true}
+                    paused={busyActuatorId !== null || busBusy}
+                    preset={preset}
+                  />
+                );
+              })()}
+
+              {activeModal.kind === 'injectors' ? (
+                <>
+                  <p className="text-xs text-slate-300">
+                    Pulsa un cilindro para cortar su inyección y comparar la caída de RPM. Al activar otro cilindro, el anterior se restaura automáticamente. Al cerrar esta ventana también se restaurará cualquier cilindro cortado.
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {cylinderActuators.map((cyl) => {
+                      const isRunning = runningActuator?.id === cyl.id;
+                      const isBusy = busyActuatorId === cyl.id;
+                      const res = resultsMap[cyl.id];
+
+                      return (
+                        <div
+                          key={cyl.id}
+                          className={`rounded-xl border p-3 transition flex flex-col justify-between gap-2.5 ${
+                            isRunning
+                              ? 'border-rose-500/60 bg-rose-500/10'
+                              : 'border-renault-border bg-renault-card/70'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-bold text-white">
+                              Cilindro {cyl.cylinderNumber}
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-400">
+                              {cyl.startHex}
+                            </span>
+                          </div>
+
+                          <div className="min-h-[22px]">
+                            {isRunning ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
+                                <Activity className="h-3 w-3 animate-pulse" />
+                                CORTADO
+                              </span>
+                            ) : res ? (
+                              renderStatusBadge(res, false)
+                            ) : (
+                              <span className="text-[10px] text-emerald-300/80">
+                                Inyección normal
+                              </span>
+                            )}
+                          </div>
+
+                          {!isRunning ? (
+                            <button
+                              type="button"
+                              onClick={() => handleStartActuator(cyl)}
+                              disabled={disabled}
+                              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-renault-gold px-2.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-yellow-300 transition disabled:opacity-40"
+                            >
+                              {isBusy ? (
+                                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Zap className="h-3.5 w-3.5" />
+                              )}
+                              Apagar
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleStopActuator(cyl)}
+                              disabled={isBusy}
+                              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/30 transition"
+                            >
+                              <Square className="h-3 w-3 fill-current" />
+                              Restaurar
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : modalActuator ? (() => {
+                const isRunning = runningActuator?.id === modalActuator.id;
+                const isBusy = busyActuatorId === modalActuator.id;
+                const res = resultsMap[modalActuator.id];
+
+                return (
+                  <div className="space-y-3">
+                    {modalActuator.description && (
+                      <p className="text-xs text-slate-200 leading-relaxed">
+                        {modalActuator.description}
+                      </p>
+                    )}
+
+                    {modalActuator.conditionNote && (
+                      <div className="flex items-start gap-2 rounded-lg border border-slate-700/80 bg-slate-900/70 p-3 text-xs text-slate-200 leading-snug">
+                        <ClipboardList className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+                        <span>
+                          <strong className="text-sky-300">Condiciones:</strong>{' '}
+                          {modalActuator.conditionNote}
+                        </span>
+                      </div>
+                    )}
+
+                    {modalActuator.cautionNote && (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-200 leading-snug">
+                        <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                        <span>{modalActuator.cautionNote}</span>
+                      </div>
+                    )}
+
+                    <div className="rounded-xl border border-renault-border bg-[#0A0F18] p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-400 font-semibold">Estado de ejecución</span>
+                        {renderStatusBadge(res, isRunning) ?? (
+                          <span className="text-[11px] text-slate-500">En espera</span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-3 font-mono text-[10px] text-slate-400">
+                        <span>Inicio: {modalActuator.startHex}</span>
+                        {modalActuator.stopHex && <span>Parada: {modalActuator.stopHex}</span>}
+                        {res?.rawResponseHex && (
+                          <span className="text-emerald-300">RX: {res.rawResponseHex}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                      {!isRunning ? (
+                        <button
+                          type="button"
+                          onClick={() => handleStartActuator(modalActuator)}
+                          disabled={disabled}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-renault-gold px-4 py-2 text-xs font-bold text-slate-950 hover:bg-yellow-300 transition disabled:opacity-40"
+                        >
+                          {isBusy ? (
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5 fill-current" />
+                          )}
+                          {modalActuator.protocol === 'routine_31'
+                            ? 'Ejecutar Rutina'
+                            : 'Activar Actuador'}
+                        </button>
+                      ) : (
+                        <>
+                          {modalActuator.statusHex && (
+                            <button
+                              type="button"
+                              onClick={() => handlePollStatus(modalActuator)}
+                              disabled={isBusy}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-renault-border bg-slate-800 px-3 py-2 text-xs text-slate-200 hover:border-renault-gold/60 disabled:opacity-40"
+                            >
+                              <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
+                              Consultar Estado
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleStopActuator(modalActuator)}
+                            disabled={isBusy}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-500/20 px-4 py-2 text-xs font-bold text-rose-200 hover:bg-rose-500/30 transition"
+                          >
+                            <Square className="h-3.5 w-3.5 fill-current" />
+                            Detener / Restaurar
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })() : null}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

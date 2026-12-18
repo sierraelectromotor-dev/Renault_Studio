@@ -2,9 +2,11 @@ import React from 'react';
 import {
   AlertOctagon,
   Binary,
+  Camera,
   CheckCircle2,
   Database,
   Eraser,
+  Loader2,
   Power,
   RefreshCw,
   Shield,
@@ -22,6 +24,7 @@ import {
   type DdtEcuDatabase,
   type DdtMatchCandidate,
   type DecodedDtc,
+  type DtcContextReport,
   type EcuDefinition,
   type UdsEngine,
 } from '@renault-studio/core-uds';
@@ -32,6 +35,7 @@ import {
   lookupDtcDescriptions,
   matchDdtEcuFiles,
 } from '../services/ddt_client';
+import { loadOfflineDdtDb, saveOfflineDdtDb } from '../storage/ddt_offline_cache';
 
 interface EcuInspectorProps {
   ecu: EcuDefinition;
@@ -73,6 +77,12 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
   const [pauseLiveSignal, setPauseLiveSignal] = React.useState(0);
   const [idModalOpen, setIdModalOpen] = React.useState(false);
   const [ecuSubTab, setEcuSubTab] = React.useState<'diag' | 'actuators'>('diag');
+  const [ffModal, setFfModal] = React.useState<{
+    dtc: DecodedDtc;
+    loading: boolean;
+    report: DtcContextReport | null;
+    error: string | null;
+  } | null>(null);
 
   // Native Renault DDT2000 database state (auto-matched from C:\DDT2000data or imported .xml)
   const [ddtDb, setDdtDb] = React.useState<DdtEcuDatabase | null>(null);
@@ -255,6 +265,17 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
               onDtcDictUpdateRef.current?.(loaded.dtcDevices);
             }
           }
+        } else {
+          // Offline fallback (Android APK or standalone PC without C:\DDT2000data)
+          const offline = await loadOfflineDdtDb(ecu.id);
+          if (activeReadIdRef.current === myReadId && offline) {
+            ddtCacheRef.current.set(`${ecu.id}:${modelCode ?? 'ALL'}`, offline);
+            setDdtDb(offline);
+            if (Object.keys(offline.dtcDevices).length > 0) {
+              setExtraDtcDict((prev) => ({ ...prev, ...offline.dtcDevices }));
+              onDtcDictUpdateRef.current?.(offline.dtcDevices);
+            }
+          }
         }
       } finally {
         if (activeReadIdRef.current === myReadId) {
@@ -284,8 +305,10 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
 
   const handleImportDdtXml = React.useCallback((xmlText: string, fileName: string) => {
     const parsed = parseDdt2000EcuXml(xmlText, fileName);
+    ddtCacheRef.current.set(`${ecu.id}:${modelCode ?? 'ALL'}`, parsed);
     setDdtDb(parsed);
-  }, []);
+    void saveOfflineDdtDb(ecu.id, parsed);
+  }, [ecu.id, modelCode]);
 
   // Restore cached DDT2000 DB for the newly selected ECU immediately so a previous ECU's XML never flashes
   React.useEffect(() => {
@@ -377,6 +400,24 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
     return runDtcClear(pendingList);
   };
   const handleClearSinglePendingDtc = (dtc: DecodedDtc) => runDtcClear([dtc]);
+
+  const handleOpenFreezeFrame = async (dtc: DecodedDtc) => {
+    if (!uds || !connected || busBusy) return;
+    await pauseLiveIfNeeded();
+    setFfModal({ dtc, loading: true, report: null, error: null });
+    try {
+      await selectTargetChannel();
+      const report = await uds.readDtcContext(dtc.rawHex);
+      setFfModal({ dtc, loading: false, report, error: null });
+    } catch (err) {
+      setFfModal({
+        dtc,
+        loading: false,
+        report: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
 
   const handleSwitchSession = async (code: number, label: string) => {
     if (!uds || !connected || busBusy) return;
@@ -664,10 +705,20 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
                               {d.stateLabel}
                             </span>
                           </div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5">
                             <span className="font-mono text-[10px] text-slate-500">
                               0x{d.status.rawByte.toString(16).toUpperCase().padStart(2, '0')}
                             </span>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenFreezeFrame(d)}
+                              disabled={controlsDisabled}
+                              title={`Ver cuadro congelado (19 04 / 19 06) de ${d.code}-${d.ftbHex}`}
+                              className="inline-flex items-center gap-1 rounded border border-renault-border bg-slate-800/80 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 hover:border-renault-gold/60 disabled:opacity-40"
+                            >
+                              <Camera className="h-2.5 w-2.5 text-renault-gold" />
+                              Contexto
+                            </button>
                             {d.stateLabel === 'PENDIENTE' && (
                               <button
                                 type="button"
@@ -801,6 +852,112 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Freeze Frame / Extended Data Context Modal */}
+      {ffModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setFfModal(null)}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-2xl border border-renault-border bg-renault-panel shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-renault-border bg-renault-card px-4 py-3">
+              <div className="flex items-center gap-2">
+                <Camera className="h-4 w-4 text-renault-gold" />
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Cuadro Congelado — {ffModal.dtc.code}-{ffModal.dtc.ftbHex}
+                  </h3>
+                  <p className="font-mono text-[11px] text-slate-400">
+                    {ecu.displayName} · DTC Raw {ffModal.dtc.rawHex}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFfModal(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              {ffModal.loading ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-300">
+                  <Loader2 className="h-4 w-4 animate-spin text-renault-gold" />
+                  Consultando 19 04 / 19 06 / OBD Modo 02...
+                </div>
+              ) : ffModal.error ? (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  {ffModal.error}
+                </div>
+              ) : ffModal.report ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="rounded-full border border-renault-border bg-slate-800 px-2.5 py-0.5 font-mono text-slate-300">
+                      Fuente: {ffModal.report.source}
+                    </span>
+                    {ffModal.report.occurrenceCounter !== undefined && (
+                      <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 font-mono text-amber-200">
+                        Ocurrencias: {ffModal.report.occurrenceCounter}
+                      </span>
+                    )}
+                    {ffModal.report.agingCounter !== undefined && (
+                      <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 font-mono text-sky-200">
+                        Aging: {ffModal.report.agingCounter}
+                      </span>
+                    )}
+                  </div>
+
+                  {ffModal.report.fields.length === 0 ? (
+                    <div className="rounded-lg border border-slate-700 bg-slate-900/60 p-4 text-center text-xs text-slate-400">
+                      La ECU no devolvió cuadro congelado para este código de falla.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-renault-border text-[10px] uppercase text-slate-400">
+                        <tr>
+                          <th className="py-1.5 pr-2">ID</th>
+                          <th className="py-1.5 pr-2">Parámetro</th>
+                          <th className="py-1.5 pr-2">Valor</th>
+                          <th className="py-1.5 text-right">Hex</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-renault-border/40">
+                        {ffModal.report.fields.map((f, i) => (
+                          <tr key={`${f.did}-${i}`}>
+                            <td className="py-1.5 pr-2 font-mono text-[10px] text-amber-300">{f.did}</td>
+                            <td className="py-1.5 pr-2 text-slate-200">{f.label}</td>
+                            <td className="py-1.5 pr-2 font-mono font-bold text-white">{f.value}</td>
+                            <td className="py-1.5 text-right font-mono text-[10px] text-slate-400">{f.rawHex}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+
+                  {(ffModal.report.snapshotRawHex || ffModal.report.extendedDataRawHex) && (
+                    <div className="rounded-lg border border-renault-border bg-[#0A0F18] p-2.5 font-mono text-[10px] text-slate-400 space-y-1 break-all">
+                      {ffModal.report.snapshotRawHex && (
+                        <div>
+                          <span className="text-slate-300">19 04 Raw:</span> {ffModal.report.snapshotRawHex}
+                        </div>
+                      )}
+                      {ffModal.report.extendedDataRawHex && (
+                        <div>
+                          <span className="text-slate-300">19 06 Raw:</span> {ffModal.report.extendedDataRawHex}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              ) : null}
             </div>
           </div>
         </div>

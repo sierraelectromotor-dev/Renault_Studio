@@ -25,6 +25,10 @@ import {
   translateDtcDescriptionToEnglish,
   ActuatorController,
   getActuatorsForEcu,
+  getSpecialRoutinesForEcu,
+  EDC17C42_WORKSHOP_ROUTINES,
+  Edc17RoutinesWizard,
+  computeRenaultVinCrc16,
 } from './index';
 
 describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
@@ -144,23 +148,52 @@ describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
     expect(learnRes.newKeyCount).toBe(3);
   });
 
-  it('runs Injectors IMA/C2I Coding & Forced DPF Regeneration Wizard', async () => {
+  it('runs Injectors IMA/C2I Coding & Forced DPF Regeneration Wizard (SID3xx, Master III EDC17, Master II EDC16C36)', async () => {
     expect(validateImaCode('A1B2C3').valid).toBe(true);
-    expect(validateImaCode('IOQ123').valid).toBe(false);
+    expect(validateImaCode('7H8K9M2', 7).valid).toBe(true);
+    expect(validateImaCode('8P1PCIB', 7).valid).toBe(true); // Real Bosch EDC17C42 IMA containing 'I'
+    expect(validateImaCode('A1B2C3', 7).valid).toBe(false);
+    expect(validateImaCode('OOQ123').valid).toBe(false);
 
+    // 1. SID3xx (6-char C2I via KWP 21 AD; ignores 1-bit fuel heater at 22 FDC4)
     const injWizard = new InjectorsDpfWizard(uds, backupManager);
     const before = await injWizard.readInjectors();
+    expect(before.protocol).toBe('continental_sid3xx_kwp');
+    expect(before.codeLength).toBe(6);
     expect(before.injectors.length).toBe(4);
+    expect(before.injectors[0].code).toBe('A1B2C3');
 
     const writeRes = await injWizard.writeInjectors([
-      { cylinder: 1, did: '2101', code: 'Z9Y8X7' },
-      { cylinder: 2, did: '2102', code: 'D4E5F6' },
-      { cylinder: 3, did: '2103', code: '7G8H9J' },
-      { cylinder: 4, did: '2104', code: 'K2M3N4' },
+      { cylinder: 1, did: '21AD#1', code: 'Z9Y8X7' },
+      { cylinder: 2, did: '21AD#2', code: 'D4E5F6' },
+      { cylinder: 3, did: '21AD#3', code: '7G8H9J' },
+      { cylinder: 4, did: '21AD#4', code: 'K2M3N4' },
     ]);
     expect(writeRes.success).toBe(true);
     expect(writeRes.verified[0].code).toBe('Z9Y8X7');
 
+    // 2. Master III M9T Bosch EDC17C42 (7-char IMA via UDS 22 FDC4 / FDC5·FD0E·FD0F·FD10)
+    const m3Sim = new BenchSimulatorTransport({ profile: 'master3_m9t', latencyMs: 0 });
+    await m3Sim.connect();
+    const m3Driver = new StnDriver(m3Sim);
+    await m3Driver.initialize();
+    const m3Wizard = new InjectorsDpfWizard(new UdsEngine(m3Driver), backupManager);
+    const m3Read = await m3Wizard.readInjectors();
+    expect(m3Read.protocol).toBe('bosch_edc17_uds');
+    expect(m3Read.codeLength).toBe(7);
+    expect(m3Read.injectors.map((i) => i.code)).toEqual(['7H8K9M2', '6G7J8L3', '8P1PCIB', '4E5G6J5']);
+    expect(m3Read.injectors.map((i) => i.did)).toEqual(['FDC5', 'FD0E', 'FD0F', 'FD10']);
+
+    const m3Write = await m3Wizard.writeInjectors([
+      { cylinder: 1, did: 'FDC5', code: '8K7M6P2' },
+      { cylinder: 2, did: 'FD0E', code: '6G7J8L3' },
+      { cylinder: 3, did: 'FD0F', code: '8P1PCIB' },
+      { cylinder: 4, did: 'FD10', code: '4E5G6J5' },
+    ]);
+    expect(m3Write.success).toBe(true);
+    expect(m3Write.verified[0].code).toBe('8K7M6P2');
+
+    // 3. Forced DPF Regeneration
     const dpfRes = await injWizard.runForcedDpfRegeneration(undefined, undefined, 5);
     expect(dpfRes.completed).toBe(true);
     expect(dpfRes.finalTelemetry.sootMassGrams).toBeLessThan(5);
@@ -201,10 +234,13 @@ describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
     await masterDriver.initialize();
     const masterUds = new UdsEngine(masterDriver);
 
-    // 1. Test over CAN 500kbps (EDC16C36 Phase 2/3)
+    // 1. Test over CAN 500kbps (EDC16C36 Phase 2/3 — official KWP 21 AD 7-char Bosch IMA)
     await masterUds.selectEcu('7E0', '7E8', 'Master II EDC16C36');
     expect((await masterUds.readDataByIdentifier('F187')).ascii).toBe('8200635663');
-    expect((await masterUds.readDataByIdentifier('2101')).ascii).toBe('8A7H2K9'); // 7-char Bosch IMA
+    const m2Wizard = new InjectorsDpfWizard(masterUds, backupManager);
+    const m2Ima = await m2Wizard.readInjectors();
+    expect(m2Ima.protocol).toBe('bosch_edc16c36_kwp');
+    expect(m2Ima.injectors[0].code).toBe('8A7H2K9'); // 7-char Bosch IMA via 21 AD
     expect((await masterUds.readDataByIdentifier('2110')).rawHex).toBe('01'); // Immo Coded
     const masterDtcs = await masterUds.readDtcByStatusMask(0xff);
     expect(masterDtcs.map((d) => d.code)).toContain('P0409');
@@ -354,11 +390,11 @@ describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
     expect(ids).toContain('obd_0C'); // RPM
     expect(ids).toContain('obd_23'); // Common Rail pressure
     expect(ids).toContain('obd_05'); // Coolant temp
-    expect(ids).toContain('did_2420'); // DPF soot mass
+    expect(ids).toContain('did_242C'); // DPF soot mass (official EDC17C42 CSF DID)
 
     const ecmBatch = await liveReader.pollParameters(
       ecmDef,
-      ecmDisc.parameters.filter((p) => ['obd_0C', 'obd_23', 'did_2420'].includes(p.id))
+      ecmDisc.parameters.filter((p) => ['obd_0C', 'obd_23', 'did_242C'].includes(p.id))
     );
     expect(ecmBatch.every((r) => r.ok)).toBe(true);
     const rpm = ecmBatch.find((r) => r.id === 'obd_0C')!;
@@ -782,6 +818,11 @@ describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
     expect(merged.filter((a) => typeof a.cylinderNumber === 'number').length).toBe(4);
     expect(merged.some((a) => a.localIdHex === '63' && a.source === 'ddt2000')).toBe(true);
 
+    // Strict exact-ECU mode returns ONLY the 3 actuators declared in the matched DDT2000 XML
+    const strictOnly = getActuatorsForEcu('7E0', parsed.actuators, undefined, { strictDdtOnly: true });
+    expect(strictOnly.length).toBe(3);
+    expect(strictOnly.every((a) => a.source === 'ddt2000')).toBe(true);
+
     // Execute EGR & Injector 1 cut-off against BenchSimulatorTransport
     const m3Sim = new BenchSimulatorTransport({ profile: 'master3_m9t', latencyMs: 0 });
     await m3Sim.connect();
@@ -888,5 +929,78 @@ describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
     expect(loganGasActs.some((a) => a.id === 'ecm_gas_coil_1')).toBe(true);
     expect(loganGasActs.some((a) => a.id === 'ecm_glow_relay')).toBe(false);
     expect(loganGasActs.some((a) => a.id === 'ecm_vcv')).toBe(false);
+
+    // Declarative ecu_capabilities.json routine filtering per selected ECU & fuel type
+    expect(getSpecialRoutinesForEcu('7E0', { modelCode: 'X62' }).map((r) => r.id)).toEqual([
+      'injectors_dpf',
+      'edc17_maintenance',
+    ]);
+    expect(getSpecialRoutinesForEcu('7E0', { modelCode: 'X52', ddtTargetName: 'EMS3125_H4M' })).toEqual([]);
+    expect(getSpecialRoutinesForEcu('742').map((r) => r.id)).toEqual(['eps']);
+    expect(getSpecialRoutinesForEcu('752').map((r) => r.id)).toEqual(['airbag']);
+    expect(getSpecialRoutinesForEcu('745').map((r) => r.id)).toEqual(['uch_keys', 'cluster_uch']);
+    expect(getSpecialRoutinesForEcu('743').map((r) => r.id)).toEqual(['cluster_uch']);
+    expect(getSpecialRoutinesForEcu('740')).toEqual([]);
+
+    // Official EDC17C42 workshop routines (dynamic 31 09 + 2E oil drain & EGR resets with backup)
+    const edc17Wiz = new Edc17RoutinesWizard(uds, backupManager);
+    const railTest = EDC17C42_WORKSHOP_ROUTINES.find((r) => r.id === 'rail_pressure_test')!;
+    const started = await edc17Wiz.startDynamicRoutine(railTest);
+    expect(started.state).toBe('running');
+    expect(started.rawResponseHex).toBe('710901');
+    const stopped = await edc17Wiz.stopDynamicRoutine(railTest);
+    expect(stopped.state).toBe('stopped');
+
+    const oilReset = EDC17C42_WORKSHOP_ROUTINES.find((r) => r.id === 'oil_drain_reset')!;
+    const oilRes = await edc17Wiz.executeResetRoutine(oilReset);
+    expect(oilRes.success).toBe(true);
+    expect((await uds.readDataByIdentifier('2112')).rawHex).toBe('01');
+
+    const egrReset = EDC17C42_WORKSHOP_ROUTINES.find((r) => r.id === 'egr_reset')!;
+    const egrRes = await edc17Wiz.executeResetRoutine(egrReset);
+    expect(egrRes.success).toBe(true);
+    expect((await uds.readDataByIdentifier('2429')).rawHex).toBe('0147');
+  });
+
+  it('reads DTC freeze frame context (19 04 / 19 06) and supports EDC17 RV/LV & VIN 3B 81 write with CRC-16/X-25', async () => {
+    // Standard CRC-16/X-25 check vector ("123456789" -> 0x906E)
+    expect(computeRenaultVinCrc16('123456789')).toBe('906E');
+    expect(computeRenaultVinCrc16('93YMAF4CEJJ161087')).toMatch(/^[0-9A-F]{4}$/);
+
+    await uds.selectEcu('7E0', '7E8', 'ECM');
+    const dtcs = await uds.readDtcByStatusMask();
+    expect(dtcs.length).toBeGreaterThan(0);
+
+    const ctx = await uds.readDtcContext(dtcs[0].rawHex);
+    expect(ctx.dtcRawHex).toBe(dtcs[0].rawHex);
+    expect(ctx.fields.length).toBeGreaterThan(0);
+    expect(['uds_1904', 'uds_1906']).toContain(ctx.source);
+
+    // Master III EDC17C42 simulator profile for RV/LV (222F) & VIN write (3B 81)
+    const m3Sim = new BenchSimulatorTransport({
+      profile: 'master3_m9t',
+      batteryVoltage: 12.8,
+      latencyMs: 0,
+    });
+    await m3Sim.connect();
+    const m3Driver = new StnDriver(m3Sim);
+    await m3Driver.initialize();
+    const m3Uds = new UdsEngine(m3Driver);
+    const m3Wiz = new Edc17RoutinesWizard(m3Uds, backupManager);
+
+    const beforeRvlv = await m3Wiz.readCruiseControlState();
+    expect(beforeRvlv.enabled).toBe(true);
+    await m3Wiz.setCruiseControlState(false);
+    expect((await m3Wiz.readCruiseControlState()).enabled).toBe(false);
+    await m3Wiz.setCruiseControlState(true);
+    expect((await m3Wiz.readCruiseControlState()).enabled).toBe(true);
+
+    await expect(m3Wiz.writeVin3B81('INVALID_VIN')).rejects.toThrow();
+    const newVin = '93YMAF4CEJJ999888';
+    const vinRes = await m3Wiz.writeVin3B81(newVin);
+    expect(vinRes.success).toBe(true);
+    expect(vinRes.vin).toBe(newVin);
+    expect(vinRes.crcHex).toBe(computeRenaultVinCrc16(newVin));
+    expect((await m3Uds.readDataByIdentifier('F190')).ascii).toBe(newVin);
   });
 });

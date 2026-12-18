@@ -28,14 +28,10 @@
         { "did": "F187", "name": "Número de Parte Renault", "dataType": "ascii", "bytes": 10, "writable": false },
         { "did": "F195", "name": "Versión de Software ECU", "dataType": "ascii", "bytes": 14, "writable": false },
         { "did": "F18A", "name": "Proveedor de Sistema", "dataType": "ascii", "bytes": 11, "writable": false },
-        { "did": "2101", "name": "Código IMA Inyector Cilindro 1", "dataType": "ascii", "bytes": 6, "writable": true, "category": "injectors" },
-        { "did": "2102", "name": "Código IMA Inyector Cilindro 2", "dataType": "ascii", "bytes": 6, "writable": true, "category": "injectors" },
-        { "did": "2103", "name": "Código IMA Inyector Cilindro 3", "dataType": "ascii", "bytes": 6, "writable": true, "category": "injectors" },
-        { "did": "2104", "name": "Código IMA Inyector Cilindro 4", "dataType": "ascii", "bytes": 6, "writable": true, "category": "injectors" },
-        { "did": "2420", "name": "Masa de Hollín DPF", "dataType": "uint16", "bytes": 2, "scale": 0.1, "offset": 0, "unit": "g", "writable": false, "category": "dpf" },
-        { "did": "2421", "name": "Temperatura Refrigerante Motor", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": -40, "unit": "°C", "writable": false, "category": "dpf" },
-        { "did": "2422", "name": "Presión Diferencial DPF", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "hPa", "writable": false, "category": "dpf" },
-        { "did": "2423", "name": "Temp. Gases Escape Pre-DPF", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "°C", "writable": false, "category": "dpf" }
+        { "did": "242C", "name": "Masa de Hollín DPF (CSF)", "dataType": "uint16", "bytes": 2, "scale": 0.01, "offset": 0, "unit": "g", "writable": false, "category": "dpf" },
+        { "did": "F405", "name": "Temperatura Refrigerante Motor (OBD)", "dataType": "uint8", "bytes": 1, "scale": 1, "offset": -40, "unit": "°C", "writable": false, "category": "dpf" },
+        { "did": "2542", "name": "Presión Diferencial DPF (CSF)", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": -32768, "unit": "hPa", "writable": false, "category": "dpf" },
+        { "did": "2442", "name": "Temp. Gases Escape Pre-DPF (CSF)", "dataType": "uint16", "bytes": 2, "scale": 0.1, "offset": -273, "unit": "°C", "writable": false, "category": "dpf" }
       ],
       "routines": [
         { "id": "F040", "name": "Regeneración Forzada de DPF", "requiresSecurity": false, "minBatteryVolts": 12.0 }
@@ -57,14 +53,15 @@
         { "did": "F187", "name": "Referencia Hardware Renault", "dataType": "ascii", "bytes": 10, "writable": false },
         { "did": "F195", "name": "Versión Software ECM M9T", "dataType": "ascii", "bytes": 14, "writable": false },
         { "did": "F18A", "name": "Proveedor ECM (Bosch / Continental)", "dataType": "ascii", "bytes": 14, "writable": false },
-        { "did": "2101", "name": "Código IMA Inyector Cilindro 1", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
-        { "did": "2102", "name": "Código IMA Inyector Cilindro 2", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
-        { "did": "2103", "name": "Código IMA Inyector Cilindro 3", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
-        { "did": "2104", "name": "Código IMA Inyector Cilindro 4", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
-        { "did": "2420", "name": "Masa de Hollín DPF", "dataType": "uint16", "bytes": 2, "scale": 0.1, "offset": 0, "unit": "g", "writable": false, "category": "dpf" },
-        { "did": "2421", "name": "Temperatura Refrigerante Motor", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": -40, "unit": "°C", "writable": false, "category": "dpf" },
-        { "did": "2422", "name": "Presión Diferencial DPF", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "hPa", "writable": false, "category": "dpf" },
-        { "did": "2423", "name": "Temp. Gases Escape Pre-DPF", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "°C", "writable": false, "category": "dpf" }
+        { "did": "FDC5", "name": "Código IMA Inyector Cilindro 1 (EDC17)", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "FD0E", "name": "Código IMA Inyector Cilindro 2 (EDC17)", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "FD0F", "name": "Código IMA Inyector Cilindro 3 (EDC17)", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "FD10", "name": "Código IMA Inyector Cilindro 4 (EDC17)", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "FDC4", "name": "Códigos IMA Todos los Inyectores (Orden 1-3-4-2)", "dataType": "ascii", "bytes": 28, "writable": true, "category": "injectors" },
+        { "did": "242C", "name": "Masa de Hollín DPF (CSF)", "dataType": "uint16", "bytes": 2, "scale": 0.01, "offset": 0, "unit": "g", "writable": false, "category": "dpf" },
+        { "did": "F405", "name": "Temperatura Refrigerante Motor (OBD)", "dataType": "uint8", "bytes": 1, "scale": 1, "offset": -40, "unit": "°C", "writable": false, "category": "dpf" },
+        { "did": "2542", "name": "Presión Diferencial DPF (CSF)", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": -32768, "unit": "hPa", "writable": false, "category": "dpf" },
+        { "did": "2442", "name": "Temp. Gases Escape Pre-DPF (CSF)", "dataType": "uint16", "bytes": 2, "scale": 0.1, "offset": -273, "unit": "°C", "writable": false, "category": "dpf" }
       ],
       "routines": [
         { "id": "F040", "name": "Regeneración Forzada DPF (Master III M9T)", "requiresSecurity": false, "minBatteryVolts": 12.0 }
@@ -87,10 +84,7 @@
         { "did": "F195", "name": "Versión Software Bosch EDC16", "dataType": "ascii", "bytes": 14, "writable": false },
         { "did": "F18A", "name": "Proveedor ECM", "dataType": "ascii", "bytes": 14, "writable": false },
         { "did": "2110", "name": "Estado Inmovilizador ECM (Banco)", "dataType": "enum", "bytes": 1, "writable": false, "enumMap": { "00": "VIRGEN (Sin código Inmo)", "01": "CODIFICADO (Bloqueado sin UCH)", "02": "DESBLOQUEADO (Autorizado Arranque)" }, "category": "immo" },
-        { "did": "2101", "name": "Código IMA Bosch Inyector Cilindro 1", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
-        { "did": "2102", "name": "Código IMA Bosch Inyector Cilindro 2", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
-        { "did": "2103", "name": "Código IMA Bosch Inyector Cilindro 3", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
-        { "did": "2104", "name": "Código IMA Bosch Inyector Cilindro 4", "dataType": "ascii", "bytes": 7, "writable": true, "category": "injectors" },
+        { "did": "2E0A", "name": "Estado Escritura IMA (EDC16C36)", "dataType": "uint8", "bytes": 1, "writable": false, "category": "injectors" },
         { "did": "2111", "name": "Presión Riel Common Rail", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "bar", "writable": false, "category": "live" },
         { "did": "2112", "name": "Presión Turbo / Sobrealimentación", "dataType": "uint16", "bytes": 2, "scale": 1, "offset": 0, "unit": "mbar", "writable": false, "category": "live" },
         { "did": "2113", "name": "Apertura Válvula EGR", "dataType": "uint8", "bytes": 1, "scale": 1, "offset": 0, "unit": "%", "writable": false, "category": "live" },

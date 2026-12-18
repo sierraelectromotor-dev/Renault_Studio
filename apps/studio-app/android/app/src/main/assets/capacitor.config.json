@@ -1,0 +1,13 @@
+{
+	"appId": "com.renaultstudio.app",
+	"appName": "Renault Studio",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https"
+	},
+	"android": {
+		"allowMixedContent": false,
+		"captureInput": true,
+		"webContentsDebuggingEnabled": true
+	}
+}

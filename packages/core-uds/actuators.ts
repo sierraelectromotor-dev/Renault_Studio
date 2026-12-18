@@ -765,14 +765,23 @@ export interface Kwp30RangeProbeResult {
   note: string;
 }
 
+export interface GetActuatorsOptions {
+  /**
+   * When true and the matched DDT2000 XML provides actuators, return ONLY actuators
+   * published by that exact ECU XML (enriched with curated Spanish descriptions when LIDs match),
+   * excluding generic built-ins that are not declared by the identified ECU.
+   */
+  strictDdtOnly?: boolean;
+}
+
 /**
- * Returns vehicle- and fuel-filtered actuators for an ECU, combining curated OEM Renault/Nissan entries
- * with any extra native actuators parsed from the matched DDT2000 XML.
+ * Returns vehicle- and fuel-filtered actuators for an ECU.
  */
 export function getActuatorsForEcu(
   txId: string,
   ddtActuators?: ActuatorDefinition[],
-  context?: ActuatorVehicleContext
+  context?: ActuatorVehicleContext,
+  options?: GetActuatorsOptions
 ): ActuatorDefinition[] {
   const normTx = txId.trim().toUpperCase();
   const model = (context?.modelCode ?? '').trim().toUpperCase();
@@ -814,6 +823,38 @@ export function getActuatorsForEcu(
   const builtins = (BUILTIN_ACTUATORS_BY_TX[normTx] ?? []).filter(matchesVehicle);
   if (!ddtActuators || ddtActuators.length === 0) {
     return builtins;
+  }
+
+  // Strict exact-ECU mode: only expose actuators explicitly declared in the matched DDT2000 XML,
+  // enriching matching LIDs with curated Spanish names/descriptions/preconditions.
+  if (options?.strictDdtOnly) {
+    const builtinByKey = new Map(
+      builtins.map((b) => [`${b.protocol}:${b.localIdHex.toUpperCase()}`, b])
+    );
+    const seen = new Set<string>();
+    const exact: ActuatorDefinition[] = [];
+    for (const ddtAct of ddtActuators) {
+      if (!matchesVehicle(ddtAct)) continue;
+      const key = `${ddtAct.protocol}:${ddtAct.localIdHex.toUpperCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const curated = builtinByKey.get(key);
+      exact.push(
+        curated
+          ? {
+              ...ddtAct,
+              name: curated.name,
+              description: curated.description ?? ddtAct.description,
+              conditionNote: curated.conditionNote ?? ddtAct.conditionNote,
+              cautionNote: curated.cautionNote ?? ddtAct.cautionNote,
+              precondition: curated.precondition,
+              cylinderNumber: curated.cylinderNumber ?? ddtAct.cylinderNumber,
+              source: 'ddt2000',
+            }
+          : ddtAct
+      );
+    }
+    return exact;
   }
 
   const seenKey = new Set(builtins.map((a) => `${a.protocol}:${a.localIdHex.toUpperCase()}`));

@@ -6,7 +6,7 @@
  * while packages/core-uds stays 100% platform-agnostic.
  */
 
-export type TransportKind = 'simulator' | 'web-serial' | 'android-bluetooth' | 'android-usb-otg';
+export type TransportKind = 'simulator' | 'web-serial' | 'android-bluetooth' | 'android-usb-otg' | 'wifi-tcp';
 
 export interface OBDDeviceDescriptor {
   /** Unique platform identifier (COM port, Bluetooth MAC, USB device path, or 'bench-sim-01') */
@@ -32,6 +32,10 @@ export interface TransportConnectOptions {
   baudRate?: number;
   /** Default command response timeout in ms (default: 3000) */
   defaultTimeoutMs?: number;
+  /** Target IP/hostname for OBD2 Wi-Fi TCP adapters (default: 192.168.0.10) */
+  host?: string;
+  /** Target TCP port for OBD2 Wi-Fi adapters (default: 35000) */
+  port?: number;
 }
 
 export interface RawFrameEvent {

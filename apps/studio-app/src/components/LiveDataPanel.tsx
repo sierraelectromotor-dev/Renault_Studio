@@ -6,7 +6,11 @@ import {
   Bookmark,
   Check,
   CheckSquare,
+  Circle,
+  Download,
   FileCode2,
+  Flag,
+  Layers,
   LineChart,
   List,
   Pause,
@@ -17,9 +21,11 @@ import {
   RotateCcw,
   Save,
   Search,
+  Square,
   Trash2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   LiveDataReader,
@@ -37,6 +43,7 @@ import {
   resolveParamDisplay,
   type CustomAliasMap,
 } from '../services/param_aliases';
+import { CombinedGraphModal } from './CombinedGraphModal';
 
 interface LiveDataPanelProps {
   ecu: EcuDefinition;
@@ -62,8 +69,42 @@ interface ParamHistory {
 }
 
 const MAX_GRAPH_SAMPLES = 60;
+const MAX_DATALOG_FRAMES = 3000;
 const DEFAULT_POLL_WINDOW = 15;
 const CUSTOM_LISTS_STORAGE_KEY = 'renault_studio_custom_live_lists_v1';
+
+interface DatalogFrame {
+  t: number;
+  event?: string;
+  values: Record<string, string>;
+}
+
+const WORKSHOP_PRESETS: Array<{ id: string; label: string; regex: RegExp }> = [
+  {
+    id: 'no_start',
+    label: 'No arranca diésel',
+    regex:
+      /engine speed|rpm|r[eé]gimen|rail|riel|sync|sincron|cam|crank|immo|inmovil|battery|bater|coolant|refrigerante|key|ignition|010c|0123|0105|22200e|22202d|22f405|atrv/i,
+  },
+  {
+    id: 'turbo_egr',
+    label: 'Turbo / EGR',
+    regex:
+      /egr|turbo|boost|sobrealiment|map|maf|air flow|airflow|intake|admisi|throttle|mariposa|010b|0110|012c|010f/i,
+  },
+  {
+    id: 'injection',
+    label: 'Inyección',
+    regex:
+      /inject|inyect|rail|riel|fuel|combust|correction|correcci|balance|flow|caudal|imv|0123|010c/i,
+  },
+  {
+    id: 'dpf',
+    label: 'Salud DPF',
+    regex:
+      /dpf|fap|soot|holl|particle|part[ií]cula|differential|diferencial|regen|exhaust|escape|csf|22242c|222542|222442|22f405/i,
+  },
+];
 
 interface SavedLiveList {
   id: string;
@@ -191,8 +232,17 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
   const [intervalMs, setIntervalMs] = React.useState<number>(350);
   const [searchText, setSearchText] = React.useState('');
   const [selectedCategory, setSelectedCategory] = React.useState<string>('ALL');
+  const [onlyWithReading, setOnlyWithReading] = React.useState<boolean>(false);
   const [visibleLimit, setVisibleLimit] = React.useState<number>(150);
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
+
+  const [recording, setRecording] = React.useState<boolean>(false);
+  const [recordedFrames, setRecordedFrames] = React.useState<DatalogFrame[]>([]);
+  const [replayIndex, setReplayIndex] = React.useState<number | null>(null);
+  const [recordedMeta, setRecordedMeta] = React.useState<Array<{ id: string; label: string; unit: string }>>([]);
+  const recordingRef = React.useRef(false);
+  const pendingEventRef = React.useRef<string | null>(null);
+  const eventSeqRef = React.useRef(0);
 
   const [obdParams, setObdParams] = React.useState<LiveParameterDef[]>([]);
   const [graphIds, setGraphIds] = React.useState<string[]>([]);
@@ -207,6 +257,8 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
   const [editingAliasDraft, setEditingAliasDraft] = React.useState<string>('');
   const [historyMap, setHistoryMap] = React.useState<Record<string, ParamHistory>>({});
   const [hz, setHz] = React.useState<number | null>(null);
+  const [combineIds, setCombineIds] = React.useState<string[]>([]);
+  const [combineModalOpen, setCombineModalOpen] = React.useState<boolean>(false);
 
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const stopFlagRef = React.useRef(false);
@@ -311,6 +363,10 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
     const q = searchText.trim().toLowerCase();
     return activeCatalog.filter((p) => {
       if (selectedCategory !== 'ALL' && p.category !== selectedCategory) return false;
+      if (onlyWithReading) {
+        const h = historyMap[p.id];
+        if (!h || h.errorText || !h.reading.ok) return false;
+      }
       if (!q) return true;
       const disp = resolveParamDisplay(p, ecu.txId, customAliases);
       return (
@@ -322,7 +378,7 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
         p.category.toLowerCase().includes(q)
       );
     });
-  }, [activeCatalog, searchText, selectedCategory, ecu.txId, customAliases]);
+  }, [activeCatalog, searchText, selectedCategory, onlyWithReading, historyMap, ecu.txId, customAliases]);
 
   const activeCatalogRef = React.useRef<LiveParameterDef[]>(activeCatalog);
   activeCatalogRef.current = activeCatalog;
@@ -540,15 +596,31 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
         if (targets.length === 0) break;
 
         const cycleStart = Date.now();
+        const cycleValues: Record<string, string> = {};
         await reader.pollParameters(
           ecu,
           targets,
           () => stopFlagRef.current,
           (r) => {
-            if (!stopFlagRef.current) mergeReading(r);
+            if (!stopFlagRef.current) {
+              mergeReading(r);
+              if (r.ok && recordingRef.current) {
+                cycleValues[r.id] = r.displayValue;
+              }
+            }
           }
         );
         if (stopFlagRef.current) break;
+
+        if (recordingRef.current && Object.keys(cycleValues).length > 0) {
+          const ev = pendingEventRef.current ?? undefined;
+          pendingEventRef.current = null;
+          setRecordedFrames((prev) =>
+            prev.length >= MAX_DATALOG_FRAMES
+              ? [...prev.slice(1), { t: cycleStart, event: ev, values: cycleValues }]
+              : [...prev, { t: cycleStart, event: ev, values: cycleValues }]
+          );
+        }
 
         const elapsed = Date.now() - cycleStart;
         const waitMs = Math.max(40, intervalMsRef.current - elapsed);
@@ -569,6 +641,103 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
   const handleStopStreaming = () => {
     stopFlagRef.current = true;
     setStreamingSafe(false);
+    if (recordingRef.current) {
+      recordingRef.current = false;
+      setRecording(false);
+      setRecordedFrames((prev) => {
+        if (prev.length > 0) setReplayIndex(prev.length - 1);
+        return prev;
+      });
+    }
+  };
+
+  const handleApplyPreset = (presetId: string) => {
+    const preset = WORKSHOP_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    const matched = activeCatalog
+      .filter((p) => {
+        const disp = getParamDisplay(p);
+        const hay = `${disp.displayName} ${p.name} ${p.shortCode} ${p.commandHex}`;
+        return preset.regex.test(hay);
+      })
+      .slice(0, 14)
+      .map((p) => p.id);
+    if (matched.length === 0) return;
+    setGraphIds(matched);
+    setActiveSavedListId('');
+    setViewMode('custom');
+  };
+
+  const handleToggleRecording = () => {
+    if (recording) {
+      recordingRef.current = false;
+      setRecording(false);
+      setRecordedFrames((prev) => {
+        if (prev.length > 0) setReplayIndex(prev.length - 1);
+        return prev;
+      });
+    } else {
+      const cols = (orderedSelectedParams.length > 0 ? orderedSelectedParams : filteredList.slice(0, DEFAULT_POLL_WINDOW)).map((p) => ({
+        id: p.id,
+        label: getParamDisplay(p).displayName,
+        unit: p.unit,
+      }));
+      setRecordedMeta(cols);
+      setRecordedFrames([]);
+      setReplayIndex(null);
+      eventSeqRef.current = 0;
+      pendingEventRef.current = null;
+      recordingRef.current = true;
+      setRecording(true);
+      if (!streaming && connected && uds && !busBusy) {
+        void handleStartStreaming();
+      }
+    }
+  };
+
+  const handleMarkEvent = () => {
+    if (!recording) return;
+    eventSeqRef.current += 1;
+    pendingEventRef.current = `Evento #${eventSeqRef.current}`;
+  };
+
+  const handleExportCsv = () => {
+    if (recordedFrames.length === 0) return;
+    const t0 = recordedFrames[0].t;
+    const idSet = new Set<string>(recordedMeta.map((m) => m.id));
+    for (const f of recordedFrames) {
+      for (const k of Object.keys(f.values)) idSet.add(k);
+    }
+    const cols = Array.from(idSet).map((id) => {
+      const meta = recordedMeta.find((m) => m.id === id);
+      const p = catalogById.get(id);
+      const label = meta?.label ?? (p ? getParamDisplay(p).displayName : id);
+      const unit = meta?.unit ?? p?.unit ?? '';
+      return { id, header: unit ? `${label} (${unit})` : label };
+    });
+    const esc = (s: string) => `"${String(s ?? '').replace(/"/g, '""')}"`;
+    const headerRow = ['timestamp_iso', 'elapsed_s', 'event', ...cols.map((c) => c.header)]
+      .map(esc)
+      .join(',');
+    const lines = [headerRow];
+    for (const f of recordedFrames) {
+      const row = [
+        new Date(f.t).toISOString(),
+        ((f.t - t0) / 1000).toFixed(2),
+        f.event ?? '',
+        ...cols.map((c) => f.values[c.id] ?? ''),
+      ]
+        .map(esc)
+        .join(',');
+      lines.push(row);
+    }
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Datalog_${ecu.txId}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleSingleSnapshot = async () => {
@@ -586,6 +755,50 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const graphIdSet = React.useMemo(() => new Set(graphIds), [graphIds]);
+
+  const selectedInFilteredCount = React.useMemo(() => {
+    let count = 0;
+    for (const p of filteredList) {
+      if (graphIdSet.has(p.id)) count++;
+    }
+    return count;
+  }, [filteredList, graphIdSet]);
+
+  const allFilteredSelected =
+    filteredList.length > 0 && selectedInFilteredCount === filteredList.length;
+  const someFilteredSelected =
+    selectedInFilteredCount > 0 && selectedInFilteredCount < filteredList.length;
+  const isListFiltered =
+    searchText.trim().length > 0 || selectedCategory !== 'ALL' || onlyWithReading;
+
+  const selectAllCheckboxRef = React.useRef<HTMLInputElement | null>(null);
+  React.useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = someFilteredSelected;
+    }
+  }, [someFilteredSelected, viewMode]);
+
+  const toggleSelectAllFiltered = () => {
+    if (filteredList.length === 0) return;
+    setActiveSavedListId('');
+    setGraphIds((prev) => {
+      const filteredIdSet = new Set(filteredList.map((p) => p.id));
+      if (allFilteredSelected) {
+        return prev.filter((id) => !filteredIdSet.has(id));
+      }
+      const next = [...prev];
+      const existing = new Set(prev);
+      for (const p of filteredList) {
+        if (!existing.has(p.id)) {
+          next.push(p.id);
+          existing.add(p.id);
+        }
+      }
+      return next;
+    });
   };
 
   const toggleGraphParam = (id: string) => {
@@ -827,6 +1040,49 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
+
+            <button
+              type="button"
+              onClick={handleToggleRecording}
+              disabled={controlsDisabled || activeCatalog.length === 0}
+              title={recording ? 'Detener grabación de datalogger' : 'Grabar sesión en vivo para exportar .CSV / Replay'}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition disabled:opacity-35 ${
+                recording
+                  ? 'border-rose-500 bg-rose-500/25 text-rose-200 animate-pulse'
+                  : 'border-renault-border bg-renault-card text-slate-200 hover:border-rose-400/60'
+              }`}
+            >
+              {recording ? (
+                <Square className="h-3 w-3 fill-current" />
+              ) : (
+                <Circle className="h-3 w-3 fill-rose-500 text-rose-500" />
+              )}
+              <span className="hidden sm:inline">{recording ? `Grabando (${recordedFrames.length})` : 'Grabar'}</span>
+            </button>
+
+            {recording && (
+              <button
+                type="button"
+                onClick={handleMarkEvent}
+                title="Marcar un evento/fallo en el instante actual de la grabación"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/20 px-2 py-1 text-xs font-semibold text-amber-200 hover:bg-amber-500/30"
+              >
+                <Flag className="h-3 w-3" />
+                <span className="hidden sm:inline">Evento</span>
+              </button>
+            )}
+
+            {!recording && recordedFrames.length > 0 && (
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                title="Descargar grabación en formato .CSV compatible con Excel"
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+              >
+                <Download className="h-3 w-3" />
+                .CSV ({recordedFrames.length})
+              </button>
+            )}
           </div>
         </div>
 
@@ -961,11 +1217,39 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                 />
               </div>
               <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={onlyWithReading}
+                    onChange={(e) => setOnlyWithReading(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-500 bg-slate-800 accent-renault-gold"
+                  />
+                  Solo con lectura
+                </label>
                 <span>
                   {orderedSelectedParams.length > 0
                     ? `${orderedSelectedParams.length} en tu lista`
                     : `Mostrando ${filteredList.length}`}
                 </span>
+                {filteredList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={toggleSelectAllFiltered}
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                      allFilteredSelected
+                        ? 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                        : 'border-renault-border bg-renault-card text-slate-200 hover:border-renault-gold/60 hover:text-white'
+                    }`}
+                  >
+                    {allFilteredSelected
+                      ? isListFiltered
+                        ? `Quitar filtrados (${filteredList.length})`
+                        : 'Deseleccionar todos'
+                      : isListFiltered
+                      ? `Seleccionar filtrados (${filteredList.length})`
+                      : `Seleccionar todos (${filteredList.length})`}
+                  </button>
+                )}
                 {orderedSelectedParams.length > 0 && (
                   <>
                     <button
@@ -989,6 +1273,25 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                 )}
               </div>
             </div>
+
+            {ecu.txId.toUpperCase() === '7E0' && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="inline-flex items-center gap-1 font-semibold text-slate-400">
+                  <Zap className="h-3 w-3 text-renault-gold" />
+                  Plantillas rápidas:
+                </span>
+                {WORKSHOP_PRESETS.map((pr) => (
+                  <button
+                    key={pr.id}
+                    type="button"
+                    onClick={() => handleApplyPreset(pr.id)}
+                    className="rounded-md border border-renault-gold/35 bg-renault-gold/10 px-2 py-0.5 font-semibold text-amber-200 hover:bg-renault-gold/20 transition"
+                  >
+                    {pr.label}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {categories.length > 1 && (
               <div className="flex flex-wrap gap-1">
@@ -1115,6 +1418,81 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
           </div>
         )}
 
+        {/* Datalogger Replay Scrubber (when stopped with recorded frames) */}
+        {!recording && recordedFrames.length > 0 && replayIndex !== null && (() => {
+          const frame = recordedFrames[Math.min(replayIndex, recordedFrames.length - 1)];
+          const t0 = recordedFrames[0].t;
+          const elapsed = ((frame.t - t0) / 1000).toFixed(1);
+          const entries = Object.entries(frame.values);
+          const eventIndices = recordedFrames
+            .map((f, i) => (f.event ? { i, label: f.event } : null))
+            .filter((x): x is { i: number; label: string } => x !== null);
+          return (
+            <div className="rounded-lg border border-sky-500/35 bg-[#0A0F18] p-2.5 space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-sky-300">
+                    Replay #{replayIndex + 1}/{recordedFrames.length}
+                  </span>
+                  <span className="font-mono text-slate-400">
+                    +{elapsed}s · {new Date(frame.t).toLocaleTimeString('es-ES')}
+                  </span>
+                  {frame.event && (
+                    <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                      <Flag className="h-2.5 w-2.5" /> {frame.event}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReplayIndex(null)}
+                  className="text-[10px] text-slate-400 hover:text-white underline"
+                >
+                  Ocultar replay
+                </button>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={recordedFrames.length - 1}
+                value={replayIndex}
+                onChange={(e) => setReplayIndex(Number(e.target.value))}
+                className="w-full accent-renault-gold"
+              />
+              {eventIndices.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {eventIndices.map((ev) => (
+                    <button
+                      key={ev.i}
+                      type="button"
+                      onClick={() => setReplayIndex(ev.i)}
+                      className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.2 text-[9px] text-amber-200 hover:bg-amber-500/25"
+                    >
+                      ⚑ {ev.label} (#{ev.i + 1})
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 max-h-28 overflow-y-auto">
+                {entries.map(([id, val]) => {
+                  const meta = recordedMeta.find((m) => m.id === id);
+                  const p = catalogById.get(id);
+                  return (
+                    <div key={id} className="rounded border border-slate-800 bg-renault-card/60 px-2 py-1">
+                      <div className="text-[9px] text-slate-400 truncate">
+                        {meta?.label ?? p?.name ?? id}
+                      </div>
+                      <div className="font-mono text-xs font-bold text-white">
+                        {val} <span className="text-[9px] font-normal text-slate-400">{meta?.unit ?? p?.unit ?? ''}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
+
         {errorMsg && (
           <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200">
             {errorMsg}
@@ -1140,7 +1518,28 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 z-10 bg-renault-card text-[10px] font-bold uppercase tracking-wider text-slate-300 border-b border-renault-border">
               <tr>
-                <th className="w-9 px-3 py-2 text-center">Sel.</th>
+                <th className="w-10 px-3 py-2 text-center">
+                  <input
+                    ref={selectAllCheckboxRef}
+                    type="checkbox"
+                    checked={allFilteredSelected}
+                    disabled={filteredList.length === 0}
+                    onChange={toggleSelectAllFiltered}
+                    aria-label={
+                      isListFiltered
+                        ? 'Seleccionar todos los parámetros filtrados'
+                        : 'Seleccionar todos los parámetros'
+                    }
+                    title={
+                      allFilteredSelected
+                        ? 'Deseleccionar todos los visibles'
+                        : isListFiltered
+                        ? `Seleccionar todos los filtrados (${filteredList.length})`
+                        : `Seleccionar todos (${filteredList.length})`
+                    }
+                    className="h-4 w-4 rounded border-slate-500 bg-slate-800 accent-renault-gold cursor-pointer disabled:opacity-35"
+                  />
+                </th>
                 <th className="px-2 py-2">Parámetro</th>
                 <th className="px-3 py-2 text-right">Valor</th>
                 <th className="hidden sm:table-cell px-3 py-2 text-right">Mín / Máx</th>
@@ -1156,7 +1555,7 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
               ) : (
                 displayedRows.map((param) => {
                   const hist = historyMap[param.id];
-                  const checked = graphIds.includes(param.id);
+                  const checked = graphIdSet.has(param.id);
                   const dec = param.decimals ?? 0;
                   const fmtBound = (n: number | null | undefined) =>
                     n === null || n === undefined
@@ -1490,63 +1889,154 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
               No hay parámetros marcados. Vuelva a <strong>Lista</strong> y seleccione los sensores a graficar.
             </div>
           ) : (
-            graphParams.map((param, idx) => {
-              const hist = historyMap[param.id];
-              const color = GRAPH_COLORS[idx % GRAPH_COLORS.length];
-              return (
-                <div
-                  key={param.id}
-                  className="rounded-xl border border-renault-border bg-renault-card/60 p-3 space-y-2"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="h-2.5 w-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: color }}
-                      />
-                      <span className="text-xs font-bold text-white truncate">
-                        {getParamDisplay(param).displayName}
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-500 shrink-0">
-                        {param.shortCode}
+            <>
+              {graphParams.filter((p) => p.numeric).length >= 2 && (() => {
+                const numericGraphParams = graphParams.filter((p) => p.numeric);
+                const validCombineIds = combineIds.filter((id) =>
+                  numericGraphParams.some((p) => p.id === id)
+                );
+                const allCombined = validCombineIds.length === numericGraphParams.length;
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-renault-border bg-renault-card px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 text-slate-300">
+                      <Layers className="h-4 w-4 text-renault-gold shrink-0" />
+                      <span>
+                        Marca los checkboxes para superponer señales ({validCombineIds.length} seleccionada
+                        {validCombineIds.length === 1 ? '' : 's'})
                       </span>
                     </div>
-                    <div className="flex items-baseline gap-1 shrink-0">
-                      <span
-                        className="font-mono text-lg font-bold tabular-nums"
-                        style={{ color }}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCombineIds(allCombined ? [] : numericGraphParams.map((p) => p.id))
+                        }
+                        className="rounded-lg border border-renault-border bg-renault-panel px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:border-renault-gold/60"
                       >
-                        {hist?.reading.displayValue ?? '--'}
-                      </span>
-                      {param.unit && (
-                        <span className="text-[11px] font-semibold text-slate-300">
-                          {param.unit}
-                        </span>
-                      )}
+                        {allCombined ? 'Quitar todas' : 'Seleccionar todas'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={validCombineIds.length < 2}
+                        onClick={() => {
+                          setCombineIds(validCombineIds);
+                          setCombineModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-renault-gold px-3 py-1 text-[11px] font-bold text-slate-950 hover:bg-yellow-300 disabled:opacity-40"
+                      >
+                        <Layers className="h-3.5 w-3.5" />
+                        Combinar gráficas ({validCombineIds.length})
+                      </button>
                     </div>
                   </div>
+                );
+              })()}
 
-                  {param.numeric ? (
-                    <LiveWaveformChart
-                      samples={hist?.samples ?? []}
-                      color={color}
-                      decimals={param.decimals ?? 0}
-                      unit={param.unit}
-                      errorText={hist?.errorText}
-                    />
-                  ) : (
-                    <div className="rounded-lg border border-renault-border/50 bg-[#080C13] px-3 py-2 font-mono text-xs text-slate-300">
-                      {hist?.errorText && hist.reading.displayValue === '--'
-                        ? `ECU respondió: ${hist.errorText}`
-                        : `Estado actual: ${hist?.reading.displayValue ?? '--'} (Raw: ${hist?.reading.rawHex || '--'})`}
+              {graphParams.map((param, idx) => {
+                const hist = historyMap[param.id];
+                const color = GRAPH_COLORS[idx % GRAPH_COLORS.length];
+                const isCombined = combineIds.includes(param.id);
+                return (
+                  <div
+                    key={param.id}
+                    className={`rounded-xl border p-3 space-y-2 transition ${
+                      isCombined
+                        ? 'border-renault-gold/70 bg-renault-gold/5'
+                        : 'border-renault-border bg-renault-card/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {param.numeric && (
+                          <input
+                            type="checkbox"
+                            checked={isCombined}
+                            onChange={() =>
+                              setCombineIds((prev) =>
+                                prev.includes(param.id)
+                                  ? prev.filter((id) => id !== param.id)
+                                  : [...prev, param.id]
+                              )
+                            }
+                            aria-label={`Incluir ${param.name} en gráfica combinada`}
+                            title="Seleccionar para combinar en una sola gráfica"
+                            className="h-4 w-4 rounded border-slate-500 bg-slate-800 accent-renault-gold cursor-pointer shrink-0"
+                          />
+                        )}
+                        <span
+                          className="h-2.5 w-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: color }}
+                        />
+                        <span className="text-xs font-bold text-white truncate">
+                          {getParamDisplay(param).displayName}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                          {param.shortCode}
+                        </span>
+                      </div>
+                      <div className="flex items-baseline gap-1 shrink-0">
+                        <span
+                          className="font-mono text-lg font-bold tabular-nums text-white"
+                        >
+                          {hist?.reading.displayValue ?? '--'}
+                        </span>
+                        {param.unit && (
+                          <span className="text-[11px] font-semibold text-slate-300">
+                            {param.unit}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  )}
-                </div>
-              );
-            })
+
+                    {param.numeric ? (
+                      <LiveWaveformChart
+                        samples={hist?.samples ?? []}
+                        color={color}
+                        decimals={param.decimals ?? 0}
+                        unit={param.unit}
+                        errorText={hist?.errorText}
+                      />
+                    ) : (
+                      <div className="rounded-lg border border-renault-border/50 bg-[#080C13] px-3 py-2 font-mono text-xs text-slate-300">
+                        {hist?.errorText && hist.reading.displayValue === '--'
+                          ? `ECU respondió: ${hist.errorText}`
+                          : `Estado actual: ${hist?.reading.displayValue ?? '--'} (Raw: ${hist?.reading.rawHex || '--'})`}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </>
           )}
         </div>
       )}
+
+      <CombinedGraphModal
+        open={combineModalOpen}
+        onClose={() => setCombineModalOpen(false)}
+        streaming={streaming}
+        onToggleStreaming={() => {
+          if (streaming) handleStopStreaming();
+          else void handleStartStreaming();
+        }}
+        series={combineIds
+          .map((id) => graphParams.find((p) => p.id === id && p.numeric))
+          .filter((p): p is LiveParameterDef => Boolean(p))
+          .map((p) => {
+            const h = historyMap[p.id];
+            return {
+              id: p.id,
+              label: getParamDisplay(p).displayName,
+              shortCode: p.shortCode,
+              unit: p.unit,
+              decimals: p.decimals ?? 0,
+              samples: h?.samples ?? [],
+              latestDisplay: h?.reading.displayValue ?? '--',
+              min: h?.min ?? null,
+              max: h?.max ?? null,
+            };
+          })}
+      />
     </div>
   );
 };
