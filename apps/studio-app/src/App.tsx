@@ -9,6 +9,7 @@ import {
   UdsEngine,
   type AdapterInfo,
   type BenchVehicleProfile,
+  type DecodedDtc,
   type DecodedVin,
   type EcuBackupRecord,
   type EcuDefinition,
@@ -32,6 +33,8 @@ import { WizardsPanel } from './components/WizardsPanel';
 import { UdsConsole } from './components/UdsConsole';
 import { HexViewer } from './components/HexViewer';
 import { BackupModal } from './components/BackupModal';
+import { lookupDtcDescriptions } from './services/ddt_client';
+import { generateDiagnosticPdfReport } from './services/pdf_report';
 
 type MainWorkspaceTab = 'inspector' | 'wizards' | 'console';
 
@@ -102,6 +105,8 @@ export default function App() {
 
   const [backups, setBackups] = React.useState<EcuBackupRecord[]>([]);
   const [backupsOpen, setBackupsOpen] = React.useState(false);
+  const [globalDtcDict, setGlobalDtcDict] = React.useState<Record<string, string>>({});
+  const [generatingReport, setGeneratingReport] = React.useState(false);
 
   const storageRef = React.useRef<PlatformBackupStorage>(new PlatformBackupStorage());
   const backupManagerRef = React.useRef<BackupManager>(new BackupManager(storageRef.current));
@@ -130,22 +135,36 @@ export default function App() {
     setMainTab('console');
   }, []);
 
-  const handleDtcCountUpdate = React.useCallback((ecuId: string, count: number) => {
-    setScanMap((prev) => {
-      const existing = prev[ecuId];
-      if (existing && existing.scanned && existing.online && existing.dtcCount === count) {
-        return prev;
-      }
-      return {
-        ...prev,
-        [ecuId]: {
-          ...(existing ?? { scanned: true, online: true }),
-          scanned: true,
-          online: true,
-          dtcCount: count,
-        },
-      };
-    });
+  const handleDtcCountUpdate = React.useCallback(
+    (ecuId: string, count: number, dtcs?: DecodedDtc[]) => {
+      setScanMap((prev) => {
+        const existing = prev[ecuId];
+        if (
+          existing &&
+          existing.scanned &&
+          existing.online &&
+          existing.dtcCount === count &&
+          !dtcs
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [ecuId]: {
+            ...(existing ?? { scanned: true, online: true }),
+            scanned: true,
+            online: true,
+            dtcCount: count,
+            dtcs: dtcs ?? existing?.dtcs,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleDtcDictUpdate = React.useCallback((entries: Record<string, string>) => {
+    setGlobalDtcDict((prev) => ({ ...prev, ...entries }));
   }, []);
 
   const applyDetectedVehicle = React.useCallback((result: VehicleDetectionResult) => {
@@ -218,7 +237,8 @@ export default function App() {
 
       await transport.connect({ baudRate: 115200 });
       const driver = new StnDriver(transport);
-      const info = await driver.initialize();
+      const isUsbSerial = transportKind === 'web-serial' || transportKind === 'android-usb-otg';
+      const info = await driver.initialize(isUsbSerial ? { enableFastBaud: true } : undefined);
       const uds = new UdsEngine(driver);
 
       uds.onLog((entry) => {
@@ -232,12 +252,12 @@ export default function App() {
       setAdapterInfo(info);
       setBatteryVoltage(info.voltage);
 
-      // Hold bus lock during initial auto-identification so EcuInspector doesn't collide on CAN
+      // Hold bus lock during initial full network scan so EcuInspector doesn't collide on CAN
       setScanningBus(true);
       setConnected(true);
       setConnecting(false);
 
-      await runVehicleIdentification(uds);
+      await runFullNetworkScan(uds);
     } catch (err) {
       setConnectionError(err instanceof Error ? err.message : String(err));
       setConnected(false);
@@ -250,6 +270,7 @@ export default function App() {
     try {
       scannerRef.current?.abort();
       udsRef.current?.stopKeepAlive();
+      await driverRef.current?.restoreDefaultBaudBeforeDisconnect().catch(() => undefined);
       driverRef.current?.dispose();
       await transportRef.current?.disconnect();
     } finally {
@@ -289,68 +310,81 @@ export default function App() {
     }
   };
 
+  const runFullNetworkScan = React.useCallback(
+    async (uds: UdsEngine) => {
+      setScanningBus(true);
+      setConnectionError(null);
+      const scanner = new NetworkScanner(uds);
+      scannerRef.current = scanner;
+
+      const nextMap: Record<string, EcuScanStatus> = {};
+      const dynamicFound: EcuDefinition[] = [];
+
+      try {
+        const result = await scanner.scanFullNetwork(
+          { mode: sweepMode, allowKLineFallback: true },
+          (progress) => {
+            setSweepProgress(progress);
+            if (progress.lastDiscovered) {
+              const mod = progress.lastDiscovered;
+              if (mod.isDynamicDiscovery) {
+                dynamicFound.push(mod.ecuDefinition);
+                setDiscoveredEcus([...dynamicFound]);
+              }
+              nextMap[mod.ecuDefinition.id] = {
+                scanned: true,
+                online: true,
+                dtcCount: mod.dtcCount,
+                dtcs: mod.dtcs,
+                partNumber: mod.partNumber,
+                supplier: mod.supplier,
+                softwareVersion: mod.softwareVersion,
+                isDynamicDiscovery: mod.isDynamicDiscovery,
+                protocolUsed: mod.protocolUsed,
+              };
+              setScanMap({ ...nextMap });
+            }
+          }
+        );
+
+        const finalMap: Record<string, EcuScanStatus> = {};
+        const finalDynamic: EcuDefinition[] = [];
+        for (const mod of result.discovered) {
+          if (mod.isDynamicDiscovery) {
+            finalDynamic.push(mod.ecuDefinition);
+          }
+          finalMap[mod.ecuDefinition.id] = {
+            scanned: true,
+            online: true,
+            dtcCount: mod.dtcCount,
+            dtcs: mod.dtcs,
+            partNumber: mod.partNumber,
+            supplier: mod.supplier,
+            softwareVersion: mod.softwareVersion,
+            isDynamicDiscovery: mod.isDynamicDiscovery,
+            protocolUsed: mod.protocolUsed,
+          };
+        }
+        setDiscoveredEcus(finalDynamic);
+        setScanMap(finalMap);
+
+        applyDetectedVehicle(result.vehicle);
+        if (result.discovered.length > 0) {
+          setSelectedEcu(result.discovered[0].ecuDefinition);
+        }
+        setSweepProgress(null);
+      } catch (err) {
+        setConnectionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setScanningBus(false);
+      }
+    },
+    [applyDetectedVehicle, sweepMode]
+  );
+
   const handleScanFullNetwork = async () => {
     if (!udsRef.current || !connected) return;
-    setScanningBus(true);
-    setConnectionError(null);
-    const scanner = new NetworkScanner(udsRef.current);
-    scannerRef.current = scanner;
-
-    const nextMap: Record<string, EcuScanStatus> = {};
-    const dynamicFound: EcuDefinition[] = [];
-
-    try {
-      const result = await scanner.scanFullNetwork(
-        { mode: sweepMode, allowKLineFallback: true },
-        (progress) => {
-          setSweepProgress(progress);
-          if (progress.lastDiscovered) {
-            const mod = progress.lastDiscovered;
-            if (mod.isDynamicDiscovery) {
-              dynamicFound.push(mod.ecuDefinition);
-              setDiscoveredEcus([...dynamicFound]);
-            }
-            nextMap[mod.ecuDefinition.id] = {
-              scanned: true,
-              online: true,
-              dtcCount: mod.dtcCount,
-              partNumber: mod.partNumber,
-              isDynamicDiscovery: mod.isDynamicDiscovery,
-              protocolUsed: mod.protocolUsed,
-            };
-            setScanMap({ ...nextMap });
-          }
-        }
-      );
-
-      const finalMap: Record<string, EcuScanStatus> = {};
-      const finalDynamic: EcuDefinition[] = [];
-      for (const mod of result.discovered) {
-        if (mod.isDynamicDiscovery) {
-          finalDynamic.push(mod.ecuDefinition);
-        }
-        finalMap[mod.ecuDefinition.id] = {
-          scanned: true,
-          online: true,
-          dtcCount: mod.dtcCount,
-          partNumber: mod.partNumber,
-          isDynamicDiscovery: mod.isDynamicDiscovery,
-          protocolUsed: mod.protocolUsed,
-        };
-      }
-      setDiscoveredEcus(finalDynamic);
-      setScanMap(finalMap);
-
-      applyDetectedVehicle(result.vehicle);
-      if (result.discovered.length > 0) {
-        setSelectedEcu(result.discovered[0].ecuDefinition);
-      }
-      setSweepProgress(null);
-    } catch (err) {
-      setConnectionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setScanningBus(false);
-    }
+    await runFullNetworkScan(udsRef.current);
   };
 
   const handleAbortScan = () => {
@@ -371,6 +405,55 @@ export default function App() {
     }
   };
 
+  const scannedModuleCount = React.useMemo(
+    () => allEcus.filter((e) => scanMap[e.id]?.online).length,
+    [allEcus, scanMap]
+  );
+
+  const handleGenerateReport = async () => {
+    if (scannedModuleCount === 0 || generatingReport) return;
+    setGeneratingReport(true);
+    try {
+      const mergedDict = { ...globalDtcDict };
+      const project = detectedVehicle?.detectedModelCode ?? selectedModel;
+      const missingByTx = new Map<string, Set<string>>();
+      for (const ecu of allEcus) {
+        const st = scanMap[ecu.id];
+        if (!st?.online || !st.dtcs) continue;
+        for (const d of st.dtcs) {
+          if (!mergedDict[d.code]) {
+            const set = missingByTx.get(ecu.txId) ?? new Set<string>();
+            set.add(d.code);
+            missingByTx.set(ecu.txId, set);
+          }
+        }
+      }
+      for (const [txId, codesSet] of missingByTx.entries()) {
+        const lookedUp = await lookupDtcDescriptions(Array.from(codesSet), txId, project);
+        Object.assign(mergedDict, lookedUp);
+      }
+      if (Object.keys(mergedDict).length > Object.keys(globalDtcDict).length) {
+        setGlobalDtcDict(mergedDict);
+      }
+
+      const modelObj = RENAULT_DACIA_DB.supportedVehicles.find((v) => v.code === selectedModel);
+      generateDiagnosticPdfReport({
+        ecus: allEcus,
+        scanMap,
+        detectedVehicle,
+        decodedVin,
+        selectedModelLabel: modelObj?.name ?? selectedModel,
+        adapterInfo,
+        batteryVoltage,
+        dtcDictionary: mergedDict,
+      });
+    } catch (err) {
+      setConnectionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGeneratingReport(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-renault-slate text-slate-100">
       <TopBar
@@ -387,6 +470,9 @@ export default function App() {
         onRefreshVoltage={handleRefreshVoltage}
         backupCount={backups.length}
         onOpenBackups={() => setBackupsOpen(true)}
+        canGenerateReport={scannedModuleCount > 0}
+        generatingReport={generatingReport}
+        onGenerateReport={handleGenerateReport}
       />
 
       {connectionError && (
@@ -422,71 +508,10 @@ export default function App() {
           supportedModels={RENAULT_DACIA_DB.supportedVehicles}
         />
 
-        <main className="flex-1 flex flex-col min-w-0 p-4 space-y-4 overflow-y-auto">
-          {/* Compact Vehicle Identity Strip */}
-          {connected && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-renault-border bg-renault-panel px-4 py-2.5">
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-                    detectedVehicle?.detectedModelName || detectedVehicle?.vin
-                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                      : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                  }`}
-                >
-                  <Car className="h-4 w-4" />
-                </div>
-                <div className="min-w-0 leading-tight">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-bold text-white truncate">
-                      {scanningBus && !detectedVehicle
-                        ? 'Identificando vehículo...'
-                        : detectedVehicle?.detectedModelName ??
-                          decodedVin?.inferredModelHint ??
-                          (detectedVehicle?.vin ? 'Vehículo Renault / OBD-II' : 'Vehículo no identificado')}
-                    </span>
-                    {detectedVehicle?.detectedViaProtocol && (
-                      <span className="rounded bg-slate-800 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                        {formatProtocolBadge(detectedVehicle)}
-                      </span>
-                    )}
-                  </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                    {detectedVehicle?.vin ? (
-                      <>
-                        <span className="font-mono text-slate-200">{detectedVehicle.vin}</span>
-                        {decodedVin?.manufacturer && <span>· {decodedVin.manufacturer}</span>}
-                      </>
-                    ) : scanningBus ? (
-                      <span>Probando UDS 22 F190, KWP 21 81 y OBD-II 09 02...</span>
-                    ) : (
-                      <span>
-                        Verifique contacto en ON (ignición) o pulse &quot;Re-identificar&quot; / &quot;Escanear Red&quot;.
-                      </span>
-                    )}
-                    {detectedVehicle?.ecmPartNumber && (
-                      <span className="font-mono text-slate-500">
-                        · Ref: {detectedVehicle.ecmPartNumber}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <button
-                onClick={handleAutoDetectVehicle}
-                disabled={scanningBus}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-renault-border bg-renault-card px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-renault-gold/60 transition disabled:opacity-40"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${scanningBus ? 'animate-spin text-renault-gold' : ''}`} />
-                Re-identificar
-              </button>
-            </div>
-          )}
-
-          {/* Clean 3-Tab Navigation */}
+        <main className="flex-1 flex flex-col min-w-0 p-3 space-y-2.5 overflow-y-auto">
+          {/* Compact Single-Row Navigation + Vehicle Pill */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-xl border border-renault-border bg-renault-panel p-1">
+            <div className="inline-flex rounded-xl border border-renault-border bg-renault-panel p-0.5">
               <button
                 onClick={() => setMainTab('inspector')}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
@@ -532,6 +557,50 @@ export default function App() {
                 )}
               </button>
             </div>
+
+            {connected && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div
+                  title={[
+                    detectedVehicle?.detectedModelName ?? decodedVin?.inferredModelHint ?? 'Vehículo no identificado',
+                    detectedVehicle?.vin ? `VIN: ${detectedVehicle.vin}` : null,
+                    detectedVehicle?.ecmPartNumber ? `Ref: ${detectedVehicle.ecmPartNumber}` : null,
+                    detectedVehicle?.detectedViaProtocol ? formatProtocolBadge(detectedVehicle) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                    detectedVehicle?.detectedModelName || detectedVehicle?.vin
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                      : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                  }`}
+                >
+                  <Car className="h-3.5 w-3.5 shrink-0" />
+                  <span className="font-bold truncate max-w-[180px]">
+                    {scanningBus && !detectedVehicle
+                      ? 'Escaneando...'
+                      : detectedVehicle?.detectedModelName ??
+                        decodedVin?.inferredModelHint ??
+                        (detectedVehicle?.vin ? 'Renault / OBD-II' : 'Sin identificar')}
+                  </span>
+                  {(detectedVehicle?.vin || detectedVehicle?.ecmPartNumber) && (
+                    <span className="hidden md:inline font-mono text-[10px] text-slate-300/90">
+                      · {detectedVehicle.vin ?? detectedVehicle.ecmPartNumber}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  onClick={handleAutoDetectVehicle}
+                  disabled={scanningBus}
+                  title="Re-identificar VIN y modelo del vehículo"
+                  className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-renault-gold/60 transition disabled:opacity-40"
+                >
+                  <RefreshCw className={`h-3 w-3 ${scanningBus ? 'animate-spin text-renault-gold' : ''}`} />
+                  <span className="hidden sm:inline">Re-identificar</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Focused Active View */}
@@ -544,6 +613,7 @@ export default function App() {
               modelCode={detectedVehicle?.detectedModelCode ?? selectedModel}
               onInspectHex={handleInspectHex}
               onDtcCountUpdate={handleDtcCountUpdate}
+              onDtcDictUpdate={handleDtcDictUpdate}
             />
           )}
 

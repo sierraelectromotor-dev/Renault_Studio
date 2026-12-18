@@ -52,8 +52,10 @@ const DEFAULT_WMI_TABLE: WmiEntry[] = [
   { wmi: 'UU1', manufacturer: 'Automobile Dacia S.A.', brand: 'Dacia / Renault', country: 'Rumanía', packageId: 'renault_dacia', notes: 'Duster, Logan, Sandero II, Dokker, Lodgy' },
   { wmi: '9FB', manufacturer: 'Renault-Sofasa S.A.S.', brand: 'Renault', country: 'Colombia', packageId: 'renault_dacia', notes: 'Duster, Logan, Sandero, Stepway, Oroch (Región Andina/LatAm)' },
   { wmi: '8A1', manufacturer: 'Renault Argentina S.A.', brand: 'Renault', country: 'Argentina', packageId: 'renault_dacia', notes: 'Kangoo, Logan, Sandero, Alaskan, Fluence (Planta Santa Isabel)' },
+  { wmi: '8AN', manufacturer: 'Nissan / Renault Argentina', brand: 'Renault Alaskan / Frontier', country: 'Argentina', packageId: 'renault_dacia', notes: 'Planta Santa Isabel Córdoba — Alaskan / Navara D23' },
   { wmi: '93Y', manufacturer: 'Renault do Brasil', brand: 'Renault', country: 'Brasil', packageId: 'renault_dacia', notes: 'Duster, Oroch, Master III, Logan, Sandero, Kwid' },
   { wmi: 'VS5', manufacturer: 'Renault España', brand: 'Renault', country: 'España', packageId: 'renault_dacia', notes: 'Palencia / Valladolid (Megane, Captur, Kadjar)' },
+  { wmi: 'VSK', manufacturer: 'Nissan Motor Ibérica (Alaskan)', brand: 'Renault Alaskan', country: 'España', packageId: 'renault_dacia', notes: 'Planta Barcelona — Renault Alaskan / Navara NP300 D23' },
   { wmi: 'X7L', manufacturer: 'Renault Russia (Avtoframos)', brand: 'Renault', country: 'Rusia', packageId: 'renault_dacia', notes: 'Logan, Sandero, Duster, Kaptur' },
   { wmi: 'KNM', manufacturer: 'Renault Korea Motors', brand: 'Renault / Samsung', country: 'Corea del Sur', packageId: 'renault_dacia', notes: 'Koleos, Fluence, Latitude, Arkana' },
   { wmi: '3N6', manufacturer: 'Nissan Mexicana (Alaskan)', brand: 'Renault Alaskan', country: 'México', packageId: 'renault_dacia', notes: 'Renault Alaskan / Plataforma Navara D23' },
@@ -180,8 +182,12 @@ export class WmiRouter {
 
     const matchedEntry = this.registry.get(wmi) ?? null;
     const vdsPrefix = vds.slice(0, 3);
+    const isAlaskanWmi = ['3N6', 'VSK', '8AN', 'MNT'].includes(wmi);
+    const isAlaskanVds = /D23|U23|^(?:CD3|DD3|BD3|AD3|CTN|CVN|CND|M23)/.test(vds);
     const inferredModelHint =
-      matchedEntry?.packageId === 'renault_dacia'
+      isAlaskanWmi || (wmi === '8A1' && isAlaskanVds) || isAlaskanVds
+        ? 'Alaskan (D23)'
+        : matchedEntry?.packageId === 'renault_dacia'
         ? RENAULT_VDS_HINTS[vdsPrefix] ?? matchRenaultVdsPrefix2(vds)?.hint
         : undefined;
 

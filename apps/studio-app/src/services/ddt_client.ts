@@ -36,6 +36,7 @@ export async function matchDdtEcuFiles(query: DdtMatchQuery): Promise<DdtMatchRe
     if (query.version) params.set('version', query.version);
     if (query.diagVersion) params.set('diagVersion', query.diagVersion);
     if (query.project) params.set('project', query.project);
+    if (query.partNumber) params.set('partNumber', query.partNumber);
 
     const res = await fetch(`/api/ddt/match?${params.toString()}`);
     if (!res.ok) return { available: false, totalEcus: 0, matches: [] };
@@ -52,5 +53,25 @@ export async function loadDdtEcuDatabase(fileName: string): Promise<DdtEcuDataba
     return (await res.json()) as DdtEcuDatabase;
   } catch {
     return null;
+  }
+}
+
+export async function lookupDtcDescriptions(
+  codes: string[],
+  txId?: string,
+  project?: string
+): Promise<Record<string, string>> {
+  if (codes.length === 0) return {};
+  try {
+    const params = new URLSearchParams();
+    params.set('codes', Array.from(new Set(codes)).join(','));
+    if (txId) params.set('txId', txId);
+    if (project && project !== 'ALL') params.set('project', project);
+    const res = await fetch(`/api/ddt/lookup-dtcs?${params.toString()}`);
+    if (!res.ok) return {};
+    const data = (await res.json()) as { descriptions?: Record<string, string> };
+    return data.descriptions ?? {};
+  } catch {
+    return {};
   }
 }

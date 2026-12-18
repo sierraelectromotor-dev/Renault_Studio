@@ -55,6 +55,7 @@ export class AndroidCapacitorTransport implements IOBDTransport {
 
   private connected = false;
   private mode: 'bluetooth' | 'usb';
+  private currentBaudRate = 115200;
   private listeners = new Set<TransportEventListener>();
 
   constructor(mode: 'bluetooth' | 'usb' = 'bluetooth') {
@@ -68,6 +69,10 @@ export class AndroidCapacitorTransport implements IOBDTransport {
 
   isConnected(): boolean {
     return this.connected;
+  }
+
+  getBaudRate(): number {
+    return this.currentBaudRate;
   }
 
   onRawTraffic(listener: TransportEventListener): () => void {
@@ -118,13 +123,15 @@ export class AndroidCapacitorTransport implements IOBDTransport {
       deviceId = available[0].id;
     }
 
+    const requestedBaud = options?.baudRate ?? 115200;
     const res = await OBDLinkNative.connect({
       deviceId,
       transport: this.mode,
-      baudRate: options?.baudRate ?? 115200,
+      baudRate: requestedBaud,
     });
 
     this.connected = res.connected;
+    this.currentBaudRate = requestedBaud;
     return {
       id: res.device.id,
       name: res.device.name,
@@ -132,7 +139,7 @@ export class AndroidCapacitorTransport implements IOBDTransport {
       address: res.device.address,
       vendorId: res.device.vendorId,
       productId: res.device.productId,
-      defaultBaudRate: options?.baudRate ?? 115200,
+      defaultBaudRate: requestedBaud,
     };
   }
 
@@ -150,6 +157,7 @@ export class AndroidCapacitorTransport implements IOBDTransport {
   async setBaudRate(baudRate: number): Promise<void> {
     if (this.mode === 'usb' && this.connected) {
       await OBDLinkNative.setBaudRate({ baudRate });
+      this.currentBaudRate = baudRate;
     }
   }
 

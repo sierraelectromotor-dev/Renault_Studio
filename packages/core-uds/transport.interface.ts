@@ -63,11 +63,25 @@ export interface IOBDTransport {
    */
   sendRaw(command: string, timeoutMs?: number): Promise<string>;
 
+  /**
+   * Optional low-level send for commands such as STN `STSBR` that emit a status token
+   * (e.g. `OK\r` or `?\r`) at the old baud rate and only emit the `>` prompt AFTER
+   * switching UART hardware to the new baud rate.
+   */
+  sendRawWaitForToken?(
+    command: string,
+    stopTokens: string[],
+    timeoutMs?: number
+  ): Promise<string>;
+
   /** Closes the physical or simulated link cleanly */
   disconnect(): Promise<void>;
 
-  /** Optional dynamic baudrate switch (used by STN2120 / vLinker FS STBR fast-baud upgrade) */
+  /** Optional dynamic baudrate switch (used by STN2120 / vLinker FS fast-baud auto-detect & upgrade) */
   setBaudRate?(baudRate: number): Promise<void>;
+
+  /** Optional getter for the active serial UART baud rate */
+  getBaudRate?(): number;
 
   /** Subscribe to raw TX/RX traffic for protocol console logging */
   onRawTraffic?(listener: TransportEventListener): () => void;

@@ -43,6 +43,8 @@ interface SimEcuState {
   dtcs: string[]; // Each entry is 8 hex chars: [DTC_HI][DTC_MID][FTB][STATUS]
   dpfRegenActive: boolean;
   dpfRegenProgress: number;
+  activeActuatorLid?: string | null;
+  activeActuatorPolls?: number;
 }
 
 function asciiToHex(str: string): string {
@@ -492,7 +494,7 @@ export class BenchSimulatorTransport implements IOBDTransport {
       this.stcsegrOn = true;
       return 'OK';
     }
-    if (cmd.startsWith('STBR')) {
+    if (cmd.startsWith('STBR') || cmd.startsWith('STSBR')) {
       return 'OK';
     }
     if (cmd.startsWith('ATSH')) {
@@ -667,10 +669,22 @@ export class BenchSimulatorTransport implements IOBDTransport {
         return '7E00';
       }
 
+      case '04': {
+        // OBD-II Mode 04: Clear Emission-Related Diagnostic Information (including Pending Mode 07 DTCs)
+        ecu.dtcs = [];
+        return '44';
+      }
+
       case '14': {
         // Airbag refuses DTC clear if Crash Data is still locked
         if (ecu.txId === '752' && ecu.dids['0401'] === '01') {
           return '7F1422'; // conditionsNotCorrect (crash data still active)
+        }
+        const arg = req.slice(2);
+        // Support targeted single-DTC clear (14 <6 hex>) in addition to group clear (FFFFFF / FF00)
+        if (arg.length === 6 && arg !== 'FFFFFF') {
+          ecu.dtcs = ecu.dtcs.filter((entry) => !entry.toUpperCase().startsWith(arg));
+          return '54';
         }
         ecu.dtcs = [];
         return '54';
@@ -679,8 +693,13 @@ export class BenchSimulatorTransport implements IOBDTransport {
       case '19': {
         const sub = req.slice(2, 4);
         if (sub === '02') {
+          const mask = req.length >= 6 ? parseInt(req.slice(4, 6), 16) : 0xff;
+          const filtered = ecu.dtcs.filter((entry) => {
+            const st = parseInt(entry.slice(6, 8), 16);
+            return (st & mask) !== 0;
+          });
           // 59 02 FF <dtcs...>
-          return `5902FF${ecu.dtcs.join('')}`;
+          return `5902FF${filtered.join('')}`;
         }
         return '7F1912';
       }
@@ -759,7 +778,57 @@ export class BenchSimulatorTransport implements IOBDTransport {
         return `6E${did}`;
       }
 
+      case '30': {
+        // Service 0x30: Renault Output Control (InputOutputControlByLocalIdentifier)
+        // Format: 30 <LID:1B> <Cmd:1B> [Option...]
+        // Cmd: 00 = Start Temporary, 20 = Start Permanent, 01 = Status, 11 = Stop
+        if (req.length < 6) return '7F3013';
+        const lid = req.slice(2, 4);
+        const cmd = req.slice(4, 6);
+        if (cmd === '00' || cmd === '20') {
+          ecu.activeActuatorLid = lid;
+          ecu.activeActuatorPolls = 0;
+          return `70${lid}01`; // 0x01 = Control in progress
+        }
+        if (cmd === '01') {
+          if (ecu.activeActuatorLid === lid) {
+            ecu.activeActuatorPolls = (ecu.activeActuatorPolls ?? 0) + 1;
+            if (ecu.activeActuatorPolls >= 2) {
+              ecu.activeActuatorLid = null;
+              return `70${lid}02`; // 0x02 = Control complete and OK
+            }
+            return `70${lid}01`; // 0x01 = Running
+          }
+          return `70${lid}02`;
+        }
+        if (cmd === '11') {
+          ecu.activeActuatorLid = null;
+          ecu.activeActuatorPolls = 0;
+          return `70${lid}11`; // 0x11 = Manually stopped
+        }
+        return '7F3012';
+      }
+
+      case '32': {
+        // Service 0x32: KWP2000 StopRoutineByLocalIdentifier (32 <RID:1B> 00)
+        const rid = req.slice(2, 4) || '00';
+        ecu.activeActuatorLid = null;
+        return `72${rid}02`;
+      }
+
       case '31': {
+        // Support KWP2000 3-byte StartRoutineByLocalIdentifier (31 <RID:1B> <Option:1B>, e.g. 31 03 00 Fuel Cut)
+        if (req.length === 6) {
+          const rid = req.slice(2, 4);
+          const opt = req.slice(4, 6);
+          if (opt === '00') {
+            ecu.activeActuatorLid = `R${rid}`;
+            return `71${rid}01`; // Routine in progress
+          }
+          if (opt === '01') {
+            return ecu.activeActuatorLid === `R${rid}` ? `71${rid}01` : `71${rid}02`;
+          }
+        }
         const sub = req.slice(2, 4);
         const rid = req.slice(4, 8);
         return this.handleRoutineControl(ecu, sub, rid, req.slice(8));

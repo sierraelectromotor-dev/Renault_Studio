@@ -2,10 +2,13 @@ import React from 'react';
 import {
   BatteryCharging,
   BatteryWarning,
+  FileDown,
   HardDriveDownload,
+  Moon,
   Plug,
   PlugZap,
   RefreshCw,
+  Sun,
 } from 'lucide-react';
 import type {
   AdapterInfo,
@@ -27,6 +30,9 @@ interface TopBarProps {
   onRefreshVoltage: () => void;
   backupCount: number;
   onOpenBackups: () => void;
+  canGenerateReport: boolean;
+  generatingReport?: boolean;
+  onGenerateReport: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -43,24 +49,80 @@ export const TopBar: React.FC<TopBarProps> = ({
   onRefreshVoltage,
   backupCount,
   onOpenBackups,
+  canGenerateReport,
+  generatingReport = false,
+  onGenerateReport,
 }) => {
+  const [theme, setTheme] = React.useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('renault_studio_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  React.useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', theme === 'dark' ? '#1C232F' : '#E6ECF4');
+    }
+    try {
+      localStorage.setItem('renault_studio_theme', theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const [largeText, setLargeText] = React.useState<boolean>(() => {
+    try {
+      return localStorage.getItem('renault_studio_text_scale') === 'large';
+    } catch {
+      return false;
+    }
+  });
+
+  React.useEffect(() => {
+    if (largeText) {
+      document.documentElement.setAttribute('data-text-scale', 'large');
+    } else {
+      document.documentElement.removeAttribute('data-text-scale');
+    }
+    try {
+      localStorage.setItem('renault_studio_text_scale', largeText ? 'large' : 'normal');
+    } catch {
+      // ignore
+    }
+  }, [largeText]);
+
   const isLowVoltage = batteryVoltage !== null && batteryVoltage < 12.2;
   const adapterLabel = adapterInfo
     ? (adapterInfo.stiResponse ?? adapterInfo.atiResponse).split('(')[0].trim()
     : null;
+  const baudLabel = adapterInfo?.baudRate
+    ? adapterInfo.baudRate >= 1000000
+      ? `${(adapterInfo.baudRate / 1000000).toFixed(adapterInfo.baudRate % 1000000 === 0 ? 0 : 1)} Mbps`
+      : `${Math.round(adapterInfo.baudRate / 1000)}k`
+    : null;
+  const baudTitle = adapterInfo?.baudRate
+    ? adapterInfo.baudAutoUpgraded
+      ? `Velocidad USB turbo temporal: ${adapterInfo.baudRate.toLocaleString()} bps (RAM, sin modificar EEPROM)`
+      : `Velocidad USB detectada: ${adapterInfo.baudRate.toLocaleString()} bps`
+    : undefined;
 
   return (
-    <header className="sticky top-0 z-30 border-b border-renault-border bg-[#0E1420]/95 backdrop-blur">
+    <header className="sticky top-0 z-30 border-t-[3px] border-t-renault-gold border-b border-renault-border bg-renault-panel shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
         {/* Compact Brand + Live Status */}
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-renault-gold text-slate-950 font-black text-sm shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-renault-gold text-slate-950 font-black text-base shadow-sm">
             RS
           </div>
           <div className="leading-tight">
             <div className="flex items-center gap-2">
-              <h1 className="text-sm font-bold tracking-tight text-white">Renault Studio</h1>
+              <h1 className="text-base font-extrabold tracking-tight text-white">Renault Studio</h1>
               <span
+                title={baudTitle}
                 className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                   connected
                     ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
@@ -73,8 +135,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                   }`}
                 />
                 {connected ? adapterLabel || 'Conectado' : 'Desconectado'}
+                {connected && baudLabel && (
+                  <span className="font-mono text-[9px] text-renault-gold/90">
+                    · {baudLabel}
+                  </span>
+                )}
               </span>
             </div>
+            <p className="text-[11px] font-medium text-renault-gold/90">
+              By Sierra Electromotor
+            </p>
           </div>
         </div>
 
@@ -148,6 +218,52 @@ export const TopBar: React.FC<TopBarProps> = ({
               <BatteryCharging className="h-3.5 w-3.5" />
             )}
             <span>{batteryVoltage !== null ? `${batteryVoltage.toFixed(1)}V` : '--.-V'}</span>
+          </button>
+
+          <button
+            onClick={onGenerateReport}
+            disabled={!canGenerateReport || generatingReport}
+            title={
+              canGenerateReport
+                ? 'Descargar informe PDF con todos los módulos revisados y sus códigos de falla'
+                : 'Escanea al menos un módulo para generar el informe PDF'
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 transition disabled:opacity-40"
+          >
+            {generatingReport ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin text-sky-300" />
+            ) : (
+              <FileDown className="h-3.5 w-3.5 text-sky-300" />
+            )}
+            <span className="hidden sm:inline">
+              {generatingReport ? 'Generando...' : 'Generar informe'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+            title={theme === 'light' ? 'Cambiar a modo oscuro (Grafito)' : 'Cambiar a modo claro (Taller Día)'}
+            className="inline-flex items-center justify-center rounded-lg border border-renault-border bg-renault-card px-2 py-1.5 text-xs font-semibold text-slate-200 hover:border-renault-gold/60 transition"
+          >
+            {theme === 'light' ? (
+              <Moon className="h-4 w-4 text-slate-700" />
+            ) : (
+              <Sun className="h-4 w-4 text-renault-gold" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLargeText((v) => !v)}
+            title={largeText ? 'Cambiar a tamaño de letra estándar' : 'Aumentar tamaño de letra para lectura a distancia'}
+            className={`inline-flex items-center justify-center rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+              largeText
+                ? 'border-renault-gold bg-renault-gold/20 text-renault-gold'
+                : 'border-renault-border bg-renault-card text-slate-200 hover:border-renault-gold/60'
+            }`}
+          >
+            {largeText ? 'A+' : 'A'}
           </button>
 
           <button

@@ -5,16 +5,25 @@ export default {
     extend: {
       colors: {
         renault: {
-          gold: '#EFDF00',
-          amber: '#F59E0B',
-          slate: '#0B0F17',
-          panel: '#111827',
-          card: '#161F30',
-          border: '#253147',
+          gold: 'rgb(var(--rs-gold) / <alpha-value>)',
+          amber: 'rgb(var(--rs-amber) / <alpha-value>)',
+          slate: 'rgb(var(--rs-slate) / <alpha-value>)',
+          panel: 'rgb(var(--rs-panel) / <alpha-value>)',
+          card: 'rgb(var(--rs-card) / <alpha-value>)',
+          border: 'rgb(var(--rs-border) / <alpha-value>)',
         },
       },
       fontFamily: {
-        mono: ['JetBrains Mono', 'Fira Code', 'Consolas', 'monospace'],
+        sans: [
+          'Segoe UI Variable Text',
+          'Inter',
+          'Segoe UI',
+          'Roboto',
+          'system-ui',
+          '-apple-system',
+          'sans-serif',
+        ],
+        mono: ['Cascadia Mono', 'JetBrains Mono', 'Fira Code', 'Consolas', 'monospace'],
       },
     },
   },

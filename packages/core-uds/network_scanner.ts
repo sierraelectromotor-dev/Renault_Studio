@@ -16,6 +16,7 @@ import {
   UdsEngine,
   UdsNegativeResponseError,
   extractValidVinFromHex,
+  type DecodedDtc,
   type EcuIdentificationResult,
   type VinReadMethod,
 } from './uds_engine';
@@ -47,14 +48,16 @@ export const RENAULT_CAN_ADDRESS_TABLE: CanAddressProbeTarget[] = [
   { txId: '742', rxId: '762', defaultName: 'Dirección Asistida Eléctrica (EPS / DAE)', domain: 'Chassis & Safety' },
   { txId: '752', rxId: '772', defaultName: 'Airbag / SRS (Seguridad Pasiva)', domain: 'Chassis & Safety' },
   { txId: '740', rxId: '760', defaultName: 'ABS / ESC Control de Estabilidad', domain: 'Chassis & Safety' },
-  { txId: '74D', rxId: '76D', defaultName: 'Freno de Estacionamiento Eléctrico (EPB)', domain: 'Chassis & Safety' },
+  { txId: '74D', rxId: '76D', defaultName: 'Freno Estacionamiento (EPB) / USM', domain: 'Chassis & Safety' },
   { txId: '75A', rxId: '77A', defaultName: 'Control Tracción 4x4 / 4WD (All-Mode)', domain: 'Powertrain' },
   { txId: '744', rxId: '764', defaultName: 'Climatización Automática (HVAC)', domain: 'Body & Immo' },
-  { txId: '74E', rxId: '76E', defaultName: 'Asistente de Estacionamiento (UPA)', domain: 'Chassis & Safety' },
-  { txId: '747', rxId: '767', defaultName: 'Radio / MediaNav / R-Link', domain: 'Cluster & HMI' },
-  { txId: '748', rxId: '768', defaultName: 'Unidad Telemática / Navegación (TCU)', domain: 'Cluster & HMI' },
+  { txId: '74E', rxId: '76E', defaultName: 'Asistente de Estacionamiento (UPA / Sonar)', domain: 'Chassis & Safety' },
+  { txId: '747', rxId: '767', defaultName: 'Radio / MediaNav / R-Link / AIVI', domain: 'Cluster & HMI' },
+  { txId: '748', rxId: '768', defaultName: 'Control 4WD / Unidad Telemática (TCU)', domain: 'Cluster & HMI' },
   { txId: '754', rxId: '774', defaultName: 'Bloqueo Eléctrico Columna (ESCL)', domain: 'Body & Immo' },
   { txId: '755', rxId: '775', defaultName: 'Cámara Frontal / Radar ADAS', domain: 'Chassis & Safety' },
+  { txId: '7B7', rxId: '7BA', defaultName: 'Cámara 360° Around View Monitor (AVM)', domain: 'Cluster & HMI' },
+  { txId: '723', rxId: '735', defaultName: 'Radar Frontal ADAS (Alaskan / Nissan)', domain: 'Chassis & Safety' },
   { txId: '791', rxId: '793', defaultName: 'Gateway de Seguridad (SGW)', domain: 'Body & Immo' },
 ];
 
@@ -104,6 +107,7 @@ export interface DiscoveredModule {
   softwareVersion?: string;
   supplier?: string;
   dtcCount: number;
+  dtcs: DecodedDtc[];
 }
 
 export interface VehicleDetectionResult {
@@ -182,13 +186,26 @@ export function inferRenaultModelCode(
 
   if (decodedVin && decodedVin.vds.length >= 2) {
     const vds3 = decodedVin.vds.slice(0, 3).toUpperCase();
-    code = VDS_TO_MODEL_CODE[vds3] ?? matchRenaultVdsPrefix2(decodedVin.vds)?.modelCode ?? null;
+    if (
+      ['3N6', 'VSK', '8AN', 'MNT'].includes(decodedVin.wmi) ||
+      /D23|U23|^(?:CD3|DD3|BD3|AD3|CTN|CVN|CND|M23)/.test(decodedVin.vds)
+    ) {
+      code = 'D23';
+    } else {
+      code = VDS_TO_MODEL_CODE[vds3] ?? matchRenaultVdsPrefix2(decodedVin.vds)?.modelCode ?? null;
+    }
   }
 
-  // Fallback inference from Bosch/Continental/Renault ECM hardware identification (useful for standalone bench ECMs or blank VIN)
+  // Fallback inference from Bosch/Continental/Renault/Nissan ECM hardware identification
   if (!code) {
     const combined = `${partNumber ?? ''} ${supplier ?? ''} ${softwareVersion ?? ''}`.toUpperCase();
     if (
+      /H60A|H60B|YS23|YD25|NP300|ALASKAN|FT2|NISSAN.*ALLIANCE|23710-?[45][JK]|\b4K[A-Z0-9]{2,3}\b|\b5J[A-Z0-9]{2,3}\b|\b427\b/.test(
+        combined
+      )
+    ) {
+      code = 'D23';
+    } else if (
       /EDC17C11|EDC17C42|EDC17C84|SID309|SID321|M9T|X62|0281017|0281018|0281019|028103|237100|237101|237102|237104|237106|6052R|2265R|4134R|3575R/.test(
         combined
       )
@@ -515,13 +532,13 @@ export class NetworkScanner {
     try {
       await this.uds.selectEcu(target.txId, target.rxId, target.defaultName);
 
-      // Probe presence: try UDS Default Session (10 01); for core Renault addresses also try KWP2000 10 C0.
+      // Probe presence: try UDS Default (10 01), KWP/Nissan Default (10 81 — Alaskan H60A), and Renault (10 C0).
       // Any positive response OR any UDS/KWP Negative Response (0x7F) proves a real ECU is listening!
       let alive = false;
-      const isCoreRenaultAddr = ['7E0', '745', '743', '740', '752', '746', '742', '7E1', '7E4'].includes(
-        target.txId
-      );
-      const probePayloads = isCoreRenaultAddr ? ['1001', '10C0'] : ['1001'];
+      const isCoreRenaultAddr = [
+        '7E0', '745', '743', '740', '752', '746', '742', '7E1', '7E4', '744', '748', '74D', '747',
+      ].includes(target.txId);
+      const probePayloads = isCoreRenaultAddr ? ['1001', '10C0', '1081'] : ['1001', '1081'];
       for (const payload of probePayloads) {
         try {
           await this.uds.sendService(payload, 1500, 1);
@@ -566,6 +583,7 @@ export class NetworkScanner {
         softwareVersion: idRes.softwareVersion,
         supplier: idRes.supplier,
         dtcCount: dtcs.length,
+        dtcs,
       };
     } catch {
       return null;
@@ -615,6 +633,7 @@ export class NetworkScanner {
         softwareVersion: swRes?.ascii,
         supplier: supRes?.ascii,
         dtcCount: dtcs.length,
+        dtcs,
       };
     } catch {
       return null;

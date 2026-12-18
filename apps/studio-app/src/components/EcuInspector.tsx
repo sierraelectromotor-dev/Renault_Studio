@@ -8,12 +8,15 @@ import {
   Power,
   RefreshCw,
   Shield,
+  Sliders,
   X,
 } from 'lucide-react';
 import {
   decodeDidValue,
   extractValidVinFromHex,
+  getActuatorsForEcu,
   parseDdt2000EcuXml,
+  resolveDtcDescription,
   UdsResetType,
   UdsSession,
   type DdtEcuDatabase,
@@ -23,7 +26,12 @@ import {
   type UdsEngine,
 } from '@renault-studio/core-uds';
 import { LiveDataPanel } from './LiveDataPanel';
-import { loadDdtEcuDatabase, matchDdtEcuFiles } from '../services/ddt_client';
+import { ActuatorsPanel } from './ActuatorsPanel';
+import {
+  loadDdtEcuDatabase,
+  lookupDtcDescriptions,
+  matchDdtEcuFiles,
+} from '../services/ddt_client';
 
 interface EcuInspectorProps {
   ecu: EcuDefinition;
@@ -32,7 +40,8 @@ interface EcuInspectorProps {
   busBusy?: boolean;
   modelCode?: string;
   onInspectHex: (title: string, hex: string, subtitle?: string) => void;
-  onDtcCountUpdate: (ecuId: string, dtcCount: number) => void;
+  onDtcCountUpdate: (ecuId: string, dtcCount: number, dtcs?: DecodedDtc[]) => void;
+  onDtcDictUpdate?: (entries: Record<string, string>) => void;
 }
 
 interface DidLiveRow {
@@ -51,6 +60,7 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
   modelCode,
   onInspectHex,
   onDtcCountUpdate,
+  onDtcDictUpdate,
 }) => {
   const [loading, setLoading] = React.useState(false);
   const [dtcs, setDtcs] = React.useState<DecodedDtc[]>([]);
@@ -58,14 +68,21 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
   const [sessionLabel, setSessionLabel] = React.useState('Default (01)');
   const [busMode, setBusMode] = React.useState<'can500' | 'kwp2000'>('can500');
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
   const liveStreamingRef = React.useRef(false);
   const [pauseLiveSignal, setPauseLiveSignal] = React.useState(0);
   const [idModalOpen, setIdModalOpen] = React.useState(false);
+  const [ecuSubTab, setEcuSubTab] = React.useState<'diag' | 'actuators'>('diag');
 
   // Native Renault DDT2000 database state (auto-matched from C:\DDT2000data or imported .xml)
   const [ddtDb, setDdtDb] = React.useState<DdtEcuDatabase | null>(null);
   const [ddtCandidates, setDdtCandidates] = React.useState<DdtMatchCandidate[]>([]);
   const [ddtLoading, setDdtLoading] = React.useState(false);
+  // Persistent per-ECU DDT cache + global DTC fallback dictionary so descriptions NEVER flicker or disappear
+  const ddtCacheRef = React.useRef<Map<string, DdtEcuDatabase>>(new Map());
+  const [extraDtcDict, setExtraDtcDict] = React.useState<Record<string, string>>({});
+  const onDtcDictUpdateRef = React.useRef(onDtcDictUpdate);
+  onDtcDictUpdateRef.current = onDtcDictUpdate;
 
   const supportsKLine = ecu.protocol.includes('KWP2000_KLINE');
   const onDtcCountUpdateRef = React.useRef(onDtcCountUpdate);
@@ -105,20 +122,32 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
     const myReadId = ++activeReadIdRef.current;
     setLoading(true);
     setErrorMsg(null);
+    setStatusMsg(null);
     try {
       await selectTargetChannel();
       if (activeReadIdRef.current !== myReadId) return;
       setSessionLabel('Default (01)');
 
       let dtcReadError: string | null = null;
-      const foundDtcs = await uds.readDtcByStatusMask(0xff).catch((err) => {
+      const foundDtcs = await uds.readDtcByStatusMask().catch((err) => {
         dtcReadError = err instanceof Error ? err.message : String(err);
         return [];
       });
       if (activeReadIdRef.current !== myReadId) return;
-      setDtcs(foundDtcs);
       if (!dtcReadError) {
-        onDtcCountUpdateRef.current(ecu.id, foundDtcs.length);
+        setDtcs(foundDtcs);
+        onDtcCountUpdateRef.current(ecu.id, foundDtcs.length, foundDtcs);
+
+        // Immediately look up cross-XML descriptions for any DTC codes so they appear even if the XML has 0/partial DTCs
+        if (foundDtcs.length > 0) {
+          const codes = Array.from(new Set(foundDtcs.map((d) => d.code)));
+          lookupDtcDescriptions(codes, ecu.txId, modelCode).then((lookedUp) => {
+            if (Object.keys(lookedUp).length > 0) {
+              setExtraDtcDict((prev) => ({ ...prev, ...lookedUp }));
+              onDtcDictUpdateRef.current?.(lookedUp);
+            }
+          });
+        }
       }
 
       const rows: DidLiveRow[] = [];
@@ -194,8 +223,7 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
 
       const anyDidOk = rows.some((r) => r.rawHex !== '--') || Boolean(ecuIdInfo?.partNumber);
       if (dtcReadError && !anyDidOk) {
-        setDdtDb(null);
-        setDdtCandidates([]);
+        // Keep any previously cached DDT2000 DB for this ECU instead of wiping DTC descriptions
         setErrorMsg(
           `La ECU (${ecu.txId}/${ecu.rxId}) no responde en bus CAN (${dtcReadError}). Verifique +15 ignición, líneas CAN-H / CAN-L y resistencia de 120 Ω.`
         );
@@ -213,16 +241,20 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
           version: ecuIdInfo?.versionCode,
           diagVersion: ecuIdInfo?.diagVersion,
           project: modelCode && modelCode !== 'ALL' ? modelCode : undefined,
+          partNumber: ecuIdInfo?.partNumber,
         });
         if (activeReadIdRef.current !== myReadId) return;
         setDdtCandidates(matchRes.matches);
         if (matchRes.matches.length > 0) {
           const loaded = await loadDdtEcuDatabase(matchRes.matches[0].entry.fileName);
           if (activeReadIdRef.current === myReadId && loaded) {
+            ddtCacheRef.current.set(`${ecu.id}:${modelCode ?? 'ALL'}`, loaded);
             setDdtDb(loaded);
+            if (Object.keys(loaded.dtcDevices).length > 0) {
+              setExtraDtcDict((prev) => ({ ...prev, ...loaded.dtcDevices }));
+              onDtcDictUpdateRef.current?.(loaded.dtcDevices);
+            }
           }
-        } else {
-          setDdtDb(null);
         }
       } finally {
         if (activeReadIdRef.current === myReadId) {
@@ -255,61 +287,75 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
     setDdtDb(parsed);
   }, []);
 
+  // Restore cached DDT2000 DB for the newly selected ECU immediately so a previous ECU's XML never flashes
+  React.useEffect(() => {
+    const cached = ddtCacheRef.current.get(`${ecu.id}:${modelCode ?? 'ALL'}`) ?? null;
+    setDdtDb(cached);
+    setDdtCandidates([]);
+    setDtcs([]);
+    setStatusMsg(null);
+    setErrorMsg(null);
+  }, [ecu.id, modelCode]);
+
   React.useEffect(() => {
     if (connected && !busBusy) {
       readEcuFull();
     } else if (!connected) {
       activeReadIdRef.current++;
+      ddtCacheRef.current.clear();
       setDtcs([]);
       setDidRows([]);
       setDdtDb(null);
       setDdtCandidates([]);
       setErrorMsg(null);
+      setStatusMsg(null);
     }
     return () => {
       activeReadIdRef.current++;
     };
   }, [connected, busBusy, ecu.id, busMode, readEcuFull]);
 
-  const handleClearDtcs = async () => {
+  const runDtcClear = async (specificPending?: DecodedDtc[]) => {
     if (!uds || !connected || busBusy) return;
     await pauseLiveIfNeeded();
     setLoading(true);
     setErrorMsg(null);
+    setStatusMsg(null);
     try {
       await selectTargetChannel();
 
-      // Open Renault Diagnostic Session (10 C0, fallback 10 03) before 14 FF FF FF
-      try {
-        await uds.diagnosticSessionControl(UdsSession.RenaultSupplier);
-        setSessionLabel('Renault (C0)');
-      } catch {
-        try {
-          await uds.diagnosticSessionControl(UdsSession.ExtendedDiagnostic);
-          setSessionLabel('Extendida (03)');
-        } catch {
-          // Continue in current session
-        }
-      }
+      const res = await uds.clearDtcsMultiProtocol({
+        isEngineEcm: ecu.txId.toUpperCase() === '7E0',
+        specificDtcHexList: specificPending?.map((d) => d.rawHex),
+      });
 
-      try {
-        await uds.clearDiagnosticInformation('FFFFFF');
-      } catch (clearErr) {
-        // Fallback for Engine ECM (7E0): try standard OBD-II Mode 04 clear
-        if (ecu.txId.toUpperCase() === '7E0') {
-          try {
-            await uds.sendService('04', 3500, 1);
-          } catch {
-            throw clearErr;
-          }
-        } else {
-          throw clearErr;
-        }
-      }
+      const activeSess = uds.getActiveSession();
+      setSessionLabel(
+        activeSess === UdsSession.RenaultSupplier
+          ? 'Renault (C0)'
+          : activeSess === UdsSession.ExtendedDiagnostic
+          ? 'Extendida (03)'
+          : 'Default (01)'
+      );
 
-      const remaining = await uds.readDtcByStatusMask(0xff).catch(() => []);
-      setDtcs(remaining);
-      onDtcCountUpdate(ecu.id, remaining.length);
+      setDtcs(res.remainingDtcs);
+      onDtcCountUpdate(ecu.id, res.remainingDtcs.length, res.remainingDtcs);
+
+      const methodsLabel = res.methodsExecuted.join(' + ');
+      if (specificPending && specificPending.length > 0) {
+        const stillPending = res.remainingDtcs.filter((d) => d.stateLabel === 'PENDIENTE').length;
+        setStatusMsg(
+          stillPending === 0
+            ? `Códigos pendientes borrados correctamente (${methodsLabel}).`
+            : `Borrado ejecutado (${methodsLabel}); permanecen ${stillPending} código(s) pendiente(s) por condición activa en la ECU.`
+        );
+      } else {
+        setStatusMsg(
+          res.remainingDtcs.length === 0
+            ? `Memoria de fallas borrada correctamente (${methodsLabel}).`
+            : `Borrado ejecutado (${methodsLabel}); permanecen ${res.remainingDtcs.length} código(s) activo(s) o con condición presente.`
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/0x22|conditionsNotCorrect/i.test(msg)) {
@@ -323,6 +369,14 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
       setLoading(false);
     }
   };
+
+  const handleClearDtcs = () => runDtcClear();
+  const handleClearPendingDtcs = () => {
+    const pendingList = dtcs.filter((d) => d.stateLabel === 'PENDIENTE');
+    if (pendingList.length === 0) return;
+    return runDtcClear(pendingList);
+  };
+  const handleClearSinglePendingDtc = (dtc: DecodedDtc) => runDtcClear([dtc]);
 
   const handleSwitchSession = async (code: number, label: string) => {
     if (!uds || !connected || busBusy) return;
@@ -351,121 +405,181 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
   };
 
   const controlsDisabled = !connected || loading || busBusy;
+  const pendingDtcs = dtcs.filter((d) => d.stateLabel === 'PENDIENTE');
   const partRow = didRows.find((r) => r.did === 'F187' && r.decoded !== 'No disponible');
   const supplierRow = didRows.find((r) => r.did === 'F18A' && r.decoded !== 'No disponible');
+  const hardwareHint = [partRow?.decoded, supplierRow?.decoded].filter(Boolean).join(' ');
+  const ecuActuatorCount = React.useMemo(
+    () =>
+      getActuatorsForEcu(ecu.txId, ddtDb?.actuators, {
+        modelCode,
+        ecuId: ecu.id,
+        ddtTargetName: ddtDb?.targetName,
+        hardwareHint,
+      }).length,
+    [ecu.txId, ecu.id, ddtDb?.actuators, ddtDb?.targetName, modelCode, hardwareHint]
+  );
 
   return (
-    <div className="space-y-4">
-      {/* Compact ECU Header */}
-      <div className="rounded-xl border border-renault-border bg-renault-panel p-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-bold text-white truncate">{ecu.displayName}</h2>
-              <span className="rounded bg-slate-800 border border-slate-700 px-2 py-0.5 font-mono text-[11px] text-amber-300">
-                {ecu.txId} / {ecu.rxId}
-              </span>
-              <span className="text-[11px] text-slate-400">Sesión: {sessionLabel}</span>
-            </div>
-
-            {/* Identification button right under ECU name */}
-            <div>
-              <button
-                type="button"
-                onClick={() => setIdModalOpen(true)}
-                disabled={!connected && didRows.length === 0}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-renault-border bg-renault-card px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-renault-gold/60 transition disabled:opacity-40"
-              >
-                <Database className="h-3.5 w-3.5 text-renault-gold" />
-                <span>Identificación ECU</span>
-                {(partRow || supplierRow) && (
-                  <span className="font-mono text-[10px] text-slate-400">
-                    · {[partRow?.decoded, supplierRow?.decoded].filter(Boolean).join(' · ')}
-                  </span>
-                )}
-              </button>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {supportsKLine && (
-              <div className="inline-flex rounded-lg border border-renault-border bg-renault-slate p-0.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setBusMode('can500')}
-                  className={`rounded px-2 py-1 font-mono font-semibold transition ${
-                    busMode === 'can500'
-                      ? 'bg-renault-gold text-slate-950'
-                      : 'text-slate-400 hover:text-white'
+    <div className="space-y-2.5">
+      {/* Ultra-Compact Single-Row ECU Action Bar (buttons only) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-renault-border bg-renault-panel px-2.5 py-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="inline-flex rounded-lg border border-renault-border bg-renault-slate p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setEcuSubTab('diag')}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-bold transition ${
+                ecuSubTab === 'diag'
+                  ? 'bg-renault-gold text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <AlertOctagon className="h-3 w-3" />
+              Diagnóstico
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                pauseLiveIfNeeded();
+                setEcuSubTab('actuators');
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-bold transition ${
+                ecuSubTab === 'actuators'
+                  ? 'bg-renault-gold text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Sliders className="h-3 w-3" />
+              Actuadores
+              {ecuActuatorCount > 0 && (
+                <span
+                  className={`rounded px-1 py-0.2 font-mono text-[9px] ${
+                    ecuSubTab === 'actuators'
+                      ? 'bg-slate-950/20 text-slate-950'
+                      : 'bg-slate-800 text-renault-gold'
                   }`}
                 >
-                  CAN
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBusMode('kwp2000')}
-                  className={`rounded px-2 py-1 font-mono font-semibold transition ${
-                    busMode === 'kwp2000'
-                      ? 'bg-sky-400 text-slate-950'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  K-Line
-                </button>
-              </div>
-            )}
-
-            <button
-              onClick={readEcuFull}
-              disabled={controlsDisabled}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-renault-gold px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-yellow-300 disabled:opacity-40"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Leer ECU
-            </button>
-            <button
-              onClick={() => handleSwitchSession(UdsSession.ExtendedDiagnostic, 'Extendida (03)')}
-              disabled={controlsDisabled}
-              title="Sesión Extendida UDS (10 03)"
-              className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2.5 py-1.5 text-xs text-slate-200 hover:border-renault-gold/60 disabled:opacity-40"
-            >
-              <Shield className="h-3.5 w-3.5 text-sky-400" />
-              10 03
-            </button>
-            <button
-              onClick={() => handleSwitchSession(UdsSession.RenaultSupplier, 'Renault (C0)')}
-              disabled={controlsDisabled}
-              title="Sesión Diagnóstico Renault (10 C0)"
-              className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2.5 py-1.5 text-xs text-slate-200 hover:border-renault-gold/60 disabled:opacity-40"
-            >
-              <Shield className="h-3.5 w-3.5 text-amber-400" />
-              10 C0
-            </button>
-            <button
-              onClick={handleEcuReset}
-              disabled={controlsDisabled}
-              title="Reiniciar ECU (11 01)"
-              className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2.5 py-1.5 text-xs text-slate-200 hover:border-rose-400/60 disabled:opacity-40"
-            >
-              <Power className="h-3.5 w-3.5 text-rose-400" />
-              Reset
+                  {ecuActuatorCount}
+                </span>
+              )}
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setIdModalOpen(true)}
+            disabled={!connected && didRows.length === 0}
+            title={`${ecu.displayName} (${ecu.txId}/${ecu.rxId}) · Sesión: ${sessionLabel}${
+              hardwareHint ? ` · ${hardwareHint}` : ''
+            }`}
+            className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-renault-gold/60 transition disabled:opacity-40"
+          >
+            <Database className="h-3 w-3 text-renault-gold" />
+            <span>ID ECU</span>
+            <span className="hidden xl:inline font-mono text-[10px] text-amber-300/90">
+              {ecu.txId}
+            </span>
+          </button>
         </div>
 
-        {errorMsg && (
-          <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-            {errorMsg}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {supportsKLine && (
+            <div className="inline-flex rounded-lg border border-renault-border bg-renault-slate p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setBusMode('can500')}
+                className={`rounded px-2 py-0.5 font-mono font-semibold transition ${
+                  busMode === 'can500'
+                    ? 'bg-renault-gold text-slate-950'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                CAN
+              </button>
+              <button
+                type="button"
+                onClick={() => setBusMode('kwp2000')}
+                className={`rounded px-2 py-0.5 font-mono font-semibold transition ${
+                  busMode === 'kwp2000'
+                    ? 'bg-sky-400 text-slate-950'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                K-Line
+              </button>
+            </div>
+          )}
+
+          <button
+            onClick={readEcuFull}
+            disabled={controlsDisabled}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-renault-gold px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-yellow-300 shadow-sm disabled:opacity-40"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+            Leer ECU
+          </button>
+          <button
+            onClick={() => handleSwitchSession(UdsSession.ExtendedDiagnostic, 'Extendida (03)')}
+            disabled={controlsDisabled}
+            title={`Sesión Extendida UDS (10 03) · Actual: ${sessionLabel}`}
+            className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2 py-1 text-[11px] text-slate-200 hover:border-renault-gold/60 disabled:opacity-40"
+          >
+            <Shield className="h-3 w-3 text-sky-400" />
+            10 03
+          </button>
+          <button
+            onClick={() => handleSwitchSession(UdsSession.RenaultSupplier, 'Renault (C0)')}
+            disabled={controlsDisabled}
+            title={`Sesión Diagnóstico Renault (10 C0) · Actual: ${sessionLabel}`}
+            className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2 py-1 text-[11px] text-slate-200 hover:border-renault-gold/60 disabled:opacity-40"
+          >
+            <Shield className="h-3 w-3 text-amber-400" />
+            10 C0
+          </button>
+          <button
+            onClick={handleEcuReset}
+            disabled={controlsDisabled}
+            title="Reiniciar ECU (11 01)"
+            className="inline-flex items-center gap-1 rounded-lg border border-renault-border bg-renault-card px-2 py-1 text-[11px] text-slate-200 hover:border-rose-400/60 disabled:opacity-40"
+          >
+            <Power className="h-3 w-3 text-rose-400" />
+            Reset
+          </button>
+        </div>
       </div>
 
-      {/* Side-by-side Workshop Split: Full-Height DTCs (Left) & Live Data List/Graph (Right) */}
-      <div className="grid gap-4 xl:grid-cols-12 items-start">
+      {errorMsg && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200">
+          {errorMsg}
+        </div>
+      )}
+      {statusMsg && !errorMsg && (
+        <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
+          {statusMsg}
+        </div>
+      )}
+
+      {ecuSubTab === 'actuators' ? (
+        <ActuatorsPanel
+          ecu={ecu}
+          uds={uds}
+          connected={connected}
+          busBusy={busBusy || loading}
+          modelCode={modelCode}
+          hardwareHint={hardwareHint}
+          ddtDb={ddtDb}
+          onSelectTargetChannel={selectTargetChannel}
+          onPauseLiveIfNeeded={pauseLiveIfNeeded}
+          onSessionLabelChange={setSessionLabel}
+        />
+      ) : (
+        /* Side-by-side Workshop Split: Compact DTCs (Left) & Wide Live Data List/Graph (Right) */
+        <div className="grid gap-3 xl:grid-cols-[340px_minmax(0,1fr)] 2xl:grid-cols-[390px_minmax(0,1fr)] items-start">
         {/* Left Column: 100% dedicated to Trouble Codes (DTC) */}
-        <div className="xl:col-span-5">
+        <div className="min-w-0">
           <div className="rounded-xl border border-renault-border bg-renault-panel overflow-hidden">
-            <div className="flex items-center justify-between border-b border-renault-border bg-renault-card/50 px-4 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-renault-border bg-renault-card/50 px-3 py-2.5">
               <div className="flex items-center gap-2">
                 <AlertOctagon className="h-4 w-4 text-rose-400" />
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
@@ -475,14 +589,30 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
                   {dtcs.length}
                 </span>
               </div>
-              <button
-                onClick={handleClearDtcs}
-                disabled={controlsDisabled || dtcs.length === 0}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
-              >
-                <Eraser className="h-3.5 w-3.5" />
-                Borrar
-              </button>
+              <div className="flex items-center gap-1.5">
+                {pendingDtcs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearPendingDtcs}
+                    disabled={controlsDisabled}
+                    title="Borrar códigos en estado PENDIENTE (UDS individual / OBD-II Modo 04 / KWP)"
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+                  >
+                    <Eraser className="h-3 w-3" />
+                    Borrar pendientes ({pendingDtcs.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleClearDtcs}
+                  disabled={controlsDisabled || dtcs.length === 0}
+                  title="Borrar todos los códigos de falla de esta ECU"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                >
+                  <Eraser className="h-3.5 w-3.5" />
+                  Borrar
+                </button>
+              </div>
             </div>
 
             <div className="p-3">
@@ -496,34 +626,61 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
                   Sin códigos de falla almacenados.
                 </div>
               ) : (
-                <div className="space-y-1.5 max-h-[540px] overflow-y-auto pr-1">
+                <div className="space-y-1.5 max-h-[calc(100vh-230px)] min-h-[360px] overflow-y-auto pr-1">
                   {dtcs.map((d) => {
-                    const deviceDesc =
-                      ddtDb?.dtcDevices[d.code] ?? ddtDb?.dtcDevices[d.rawHex.slice(0, 4)];
-                    const failureDesc = ddtDb?.dtcFailureTypes[d.ftbHex];
+                    const { deviceDesc, failureDesc } = resolveDtcDescription(
+                      d.code,
+                      d.ftbHex,
+                      d.rawHex,
+                      ddtDb?.dtcDevices,
+                      ddtDb?.dtcFailureTypes,
+                      extraDtcDict
+                    );
                     return (
                       <div
                         key={`${d.rawHex}-${d.code}`}
-                        className="rounded-lg border border-rose-500/25 bg-rose-500/5 px-3 py-2"
+                        className={`rounded-lg border border-l-4 px-3.5 py-2.5 ${
+                          d.stateLabel === 'PENDIENTE'
+                            ? 'border-sky-500/35 border-l-sky-400 bg-sky-500/10'
+                            : d.stateLabel === 'ACTIVO'
+                            ? 'border-rose-500/40 border-l-rose-500 bg-rose-500/10'
+                            : 'border-amber-500/35 border-l-amber-400 bg-amber-500/10'
+                        }`}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
-                            <span className="font-mono text-xs font-bold text-white">
+                            <span className="font-mono text-sm font-extrabold text-white">
                               {d.code}-{d.ftbHex}
                             </span>
                             <span
                               className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
                                 d.stateLabel === 'ACTIVO'
                                   ? 'bg-rose-500/30 text-rose-200'
+                                  : d.stateLabel === 'PENDIENTE'
+                                  ? 'bg-sky-500/25 text-sky-200'
                                   : 'bg-amber-500/20 text-amber-200'
                               }`}
                             >
                               {d.stateLabel}
                             </span>
                           </div>
-                          <span className="font-mono text-[10px] text-slate-500">
-                            0x{d.status.rawByte.toString(16).toUpperCase().padStart(2, '0')}
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[10px] text-slate-500">
+                              0x{d.status.rawByte.toString(16).toUpperCase().padStart(2, '0')}
+                            </span>
+                            {d.stateLabel === 'PENDIENTE' && (
+                              <button
+                                type="button"
+                                onClick={() => handleClearSinglePendingDtc(d)}
+                                disabled={controlsDisabled}
+                                title={`Borrar código pendiente ${d.code}-${d.ftbHex}`}
+                                className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/30 disabled:opacity-40"
+                              >
+                                <Eraser className="h-2.5 w-2.5" />
+                                Borrar
+                              </button>
+                            )}
+                          </div>
                         </div>
                         {(deviceDesc || failureDesc) && (
                           <div className="mt-1 text-[11px] leading-snug text-slate-300">
@@ -542,7 +699,7 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
         </div>
 
         {/* Right Column: Complete Live Data List + Graph Mode */}
-        <div className="xl:col-span-7">
+        <div className="min-w-0">
           <LiveDataPanel
             ecu={ecu}
             uds={uds}
@@ -559,6 +716,7 @@ export const EcuInspector: React.FC<EcuInspectorProps> = ({
           />
         </div>
       </div>
+      )}
 
       {/* ECU Identification Modal */}
       {idModalOpen && (

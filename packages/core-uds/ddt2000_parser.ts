@@ -15,6 +15,12 @@
 
 import { hexToBytes } from './backup_manager';
 import { decodeIso15031Dtc } from './uds_engine';
+import { translateDtcDescriptionToEnglish } from './dtc_translator';
+import {
+  classifyActuatorCategory,
+  inferActuatorPrecondition,
+  type ActuatorDefinition,
+} from './actuators';
 
 export interface DdtAutoIdent {
   diagVersion: string;
@@ -83,6 +89,8 @@ export interface DdtEcuDatabase {
   rxId: string | null;
   projects: string[];
   parameters: DdtLiveParameter[];
+  /** Native Renault Output Control (0x30) actuators extracted from the DDT2000 XML */
+  actuators: ActuatorDefinition[];
   /** Maps ISO 15031-6 5-char code (e.g. "P0530") or 4-hex ("0530") -> Renault description */
   dtcDevices: Record<string, string>;
   /** Maps 2-char FTB hex (e.g. "17") -> Renault failure type description */
@@ -103,6 +111,10 @@ export interface DdtMatchQuery {
 export interface DdtMatchCandidate {
   entry: DdtIndexEntry;
   score: number;
+  /** Estimated compatibility percentage (0..100) for UI ranking */
+  compatibilityPct: number;
+  /** True for the #1 recommended definition */
+  recommended?: boolean;
   matchReason: string;
 }
 
@@ -198,22 +210,40 @@ export function parseDdt2000Header(xmlContent: string, fileName: string): DdtInd
   };
 }
 
+const PROJECT_CODE_ALIASES: Record<string, string[]> = {
+  d23: ['d23', 'u23', 'x60a', 'x60b', 'h60a', 'h60b'],
+  xjd: ['xjd', 'hjd'],
+  h79: ['h79', 'hs', 'x79'],
+  x52: ['x52', 'l52', 'b52', 'k52'],
+  x62: ['x62', 'x62ph2'],
+  x70: ['x70'],
+  x82: ['x82'],
+  x95: ['x95', 'b95', 'k95', 'l38'],
+};
+
 /**
- * Matches a connected ECU's identification fingerprint (from 21 80 / F187 / TX/RX / model)
+ * Matches a connected ECU's identification fingerprint (from 21 80 / 21 83 / F187 / TX/RX / model)
  * against the DDT2000 index, returning ranked candidates.
  */
 export function matchDdtIndexEntries(
   entries: DdtIndexEntry[],
   query: DdtMatchQuery,
-  limit = 20
+  limit = 60
 ): DdtMatchCandidate[] {
   const qTx = query.txId?.trim().toUpperCase();
   const qRx = query.rxId?.trim().toUpperCase();
   const qSup = query.supplier?.trim().toUpperCase();
   const qSoft = query.soft?.trim().toUpperCase();
   const qVer = query.version?.trim().toUpperCase();
+  const qPart = query.partNumber?.trim().toUpperCase();
   const qDiag = query.diagVersion ? normalizeDiagVersion(query.diagVersion) : '';
   const qProj = query.project?.trim().toLowerCase();
+  const projAliases = qProj ? PROJECT_CODE_ALIASES[qProj] ?? [qProj] : [];
+  const isNissanEcu =
+    (qSup ? ['427', 'FT2', '139', '278', 'A64'].includes(qSup) : false) ||
+    (qPart ? /^4K[A-Z0-9]{2,3}$|^5J[A-Z0-9]{2,3}$|^X68[A-Z0-9]{2}$/.test(qPart) : false);
+  const isAlaskanContext = qProj === 'd23' || isNissanEcu;
+  const isCan11BitTx = Boolean(qTx && /^[0-9A-F]{3}$/.test(qTx));
 
   const scored: DdtMatchCandidate[] = [];
 
@@ -221,17 +251,57 @@ export function matchDdtIndexEntries(
     let score = 0;
     const reasons: string[] = [];
 
-    if (qTx && entry.txId) {
-      if (entry.txId !== qTx) continue; // Wrong CAN TX bus address
-      score += 20;
+    if (qTx) {
+      if (isCan11BitTx && !entry.txId) continue; // Skip CAN bus catalog / non-addressed XMLs
+      if (entry.txId && entry.txId !== qTx) continue; // Wrong CAN TX bus address
+      if (entry.txId === qTx) score += 20;
     }
     if (qRx && entry.rxId && entry.rxId === qRx) {
       score += 10;
     }
 
-    if (qProj && entry.projects.some((p) => p.toLowerCase().startsWith(qProj))) {
-      score += 25;
-      reasons.push(`Proyecto ${qProj.toUpperCase()}`);
+    const targetLower = `${entry.targetName} ${entry.fileName}`.toLowerCase();
+    const targetUpper = targetLower.toUpperCase();
+
+    if (projAliases.length > 0) {
+      const matchedProj =
+        entry.projects.some((p) => {
+          const pl = p.toLowerCase();
+          return projAliases.some((a) => pl === a || pl.startsWith(a));
+        }) || projAliases.some((a) => targetLower.includes(a));
+      if (matchedProj) {
+        score += 35;
+        reasons.push(`Proyecto ${qProj!.toUpperCase()}`);
+      }
+    }
+
+    if (isNissanEcu) {
+      if (/^N_|N_H60|H60A|H60B|NISSAN/.test(targetUpper)) {
+        score += 25;
+        reasons.push('Plataforma Nissan');
+      } else if (/EMS31|S3000|ME17|VALEO/.test(targetUpper)) {
+        score -= 10;
+      }
+    }
+
+    // Renault Alaskan (D23) / Navara TCM (TX 7E1) uses JATCO JR710E (RE7R01A) 7AT,
+    // NOT Mercedes-Benz X-Class 470 VGS4-NAG2 (which also carries project tag x60B).
+    if (isAlaskanContext && qTx === '7E1') {
+      if (/N_H60B_TCM/i.test(targetUpper)) {
+        score += 45;
+        reasons.push('TCM 7AT JR710E / RE7R01A');
+      } else if (/N_H60A_.*(CVT|TCM)/i.test(targetUpper)) {
+        score += 35;
+        reasons.push('TCM 7AT JR710E (19MY)');
+      } else if (/VGS4NAG2|NAG2|470_VGS/i.test(targetUpper)) {
+        score -= 35;
+        reasons.push('Mercedes X-Class (no JR710E)');
+      }
+    }
+
+    if (qPart && qPart.length >= 4 && targetUpper.includes(qPart)) {
+      score += 40;
+      reasons.push(`Ref ${qPart}`);
     }
 
     // Score AutoIdents
@@ -270,21 +340,28 @@ export function matchDdtIndexEntries(
     }
 
     // Filename/Target soft hint bonus if AutoIdents didn't list exact version
-    if (qSoft && entry.targetName.toUpperCase().includes(qSoft)) {
+    if (qSoft && qSoft !== '0000' && targetUpper.includes(qSoft)) {
       score += 15;
     }
 
-    if (score >= 25) {
+    // Keep all same-TX candidates available (minimum score 20 when TX matches)
+    if (score >= 20) {
+      const compatibilityPct = Math.max(15, Math.min(99, Math.round((score / 150) * 100)));
       scored.push({
         entry,
         score,
+        compatibilityPct,
         matchReason: reasons.join(' | ') || entry.functionName,
       });
     }
   }
 
   scored.sort((a, b) => b.score - a.score || b.entry.fileName.localeCompare(a.entry.fileName));
-  return scored.slice(0, limit);
+  const top = scored.slice(0, limit);
+  if (top.length > 0) {
+    top[0] = { ...top[0], recommended: true };
+  }
+  return top;
 }
 
 function classifyDdtParameter(name: string, comment?: string): DdtParamCategory {
@@ -352,6 +429,8 @@ export function parseDdt2000EcuXml(xmlContent: string, fileName: string): DdtEcu
   const dataDefs = new Map<string, ParsedDataDef>();
   const dtcDevices: Record<string, string> = {};
   const dtcFailureTypes: Record<string, string> = {};
+  const actuators: ActuatorDefinition[] = [];
+  const seenActuatorKeys = new Set<string>();
 
   const datasStart = xmlContent.indexOf('<Datas');
   const datasEnd = xmlContent.indexOf('</Datas>');
@@ -443,8 +522,9 @@ export function parseDdt2000EcuXml(xmlContent: string, fileName: string): DdtEcu
           const lo = valNum & 0xff;
           const { code } = decodeIso15031Dtc(hi, lo, 0);
           const hex4 = valNum.toString(16).toUpperCase().padStart(4, '0');
-          if (!dtcDevices[code]) dtcDevices[code] = text;
-          if (!dtcDevices[hex4]) dtcDevices[hex4] = text;
+          const translated = translateDtcDescriptionToEnglish(text);
+          if (!dtcDevices[code]) dtcDevices[code] = translated;
+          if (!dtcDevices[hex4]) dtcDevices[hex4] = translated;
         }
       }
     }
@@ -453,8 +533,44 @@ export function parseDdt2000EcuXml(xmlContent: string, fileName: string): DdtEcu
         const valNum = Number(valNumStr);
         if (valNum >= 0 && valNum <= 0xff) {
           const ftbHex = valNum.toString(16).toUpperCase().padStart(2, '0');
-          dtcFailureTypes[ftbHex] = text;
+          dtcFailureTypes[ftbHex] = translateDtcDescriptionToEnglish(text);
         }
+      }
+    }
+
+    // Extract native Renault Output Control (Service 0x30) actuator lists
+    if (
+      enumMap &&
+      /^(Output\s*(?:Temporary|Permanent)\s*Control\s*List|Output(?:Temporary|Permanent)ControlList)$/i.test(
+        name
+      )
+    ) {
+      const isPermanent = /permanent/i.test(name);
+      const startCmd = isPermanent ? '20' : '00';
+      for (const [valNumStr, text] of Object.entries(enumMap)) {
+        const valNum = Number(valNumStr);
+        if (valNum <= 0 || valNum > 0xfe) continue;
+        const lidHex = valNum.toString(16).toUpperCase().padStart(2, '0');
+        const dedupKey = `kwp_30:${lidHex}`;
+        if (seenActuatorKeys.has(dedupKey)) continue;
+        seenActuatorKeys.add(dedupKey);
+
+        const translatedName = translateDtcDescriptionToEnglish(text);
+        const cylMatch = translatedName.match(/(?:fuel\s+)?injector\s*([1-4])\b/i);
+        actuators.push({
+          id: `ddt_act_${lidHex}`,
+          name: translatedName,
+          category: classifyActuatorCategory(translatedName, header.txId),
+          protocol: 'kwp_30',
+          localIdHex: lidHex,
+          controlMode: isPermanent ? 'permanent' : 'temporary',
+          startHex: `30${lidHex}${startCmd}`,
+          statusHex: `30${lidHex}01`,
+          stopHex: `30${lidHex}11`,
+          precondition: inferActuatorPrecondition(translatedName, lidHex),
+          cylinderNumber: cylMatch ? Number(cylMatch[1]) : undefined,
+          source: 'ddt2000',
+        });
       }
     }
 
@@ -591,8 +707,29 @@ export function parseDdt2000EcuXml(xmlContent: string, fileName: string): DdtEcu
   };
   const priorityScore = (p: DdtLiveParameter): number => {
     const n = p.name.toLowerCase();
-    if (n === 'engine speed' || n === 'engine coolant temperature' || n === 'vehicle speed') return 0;
-    if (/rail pressure|battery voltage|total vehicle distance|boost pressure|atmospheric pressure|fuel temperature|oil temperature|key state|engine status|pedal|protected state|immobilizer - engine not running|cranking autorisation/.test(n)) {
+    const core = n
+      .replace(/^dataread_\$[0-9a-f]+_#\d+_bit\d+_/, '')
+      .replace(/^dataread_\$[0-9a-f]+_#\d+_/, '');
+    if (
+      core === 'engine speed' ||
+      core === 'engine coolant temperature' ||
+      core === 'vehicle speed' ||
+      core === 'output rev' ||
+      core === 'vhcl/s se-a/t' ||
+      core === 'atf temp 1' ||
+      core === 'atf temp 2' ||
+      core === 'slct lvr posi' ||
+      core === 'gear' ||
+      core === 'input speed' ||
+      core === 'estm vsp sig'
+    ) {
+      return 0;
+    }
+    if (
+      /rail pressure|battery volt|battery voltage|total vehicle distance|boost pressure|atmospheric pressure|fuel temperature|oil temperature|key state|engine status|pedal|protected state|immobilizer - engine not running|cranking autorisation|sol mon|f carr gr rev|tc slip speed|gear ratio|f-safe ind|shift mode|atf temp se|line pres sol|on off sol|shift ind signal/.test(
+        core
+      )
+    ) {
       return 1;
     }
     return 2;
@@ -612,6 +749,7 @@ export function parseDdt2000EcuXml(xmlContent: string, fileName: string): DdtEcu
     rxId: header.rxId,
     projects: header.projects,
     parameters,
+    actuators,
     dtcDevices,
     dtcFailureTypes,
   };

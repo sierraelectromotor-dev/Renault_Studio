@@ -22,6 +22,9 @@ import {
   decodeDdtParameterValue,
   matchDdtIndexEntries,
   parseDdt2000Header,
+  translateDtcDescriptionToEnglish,
+  ActuatorController,
+  getActuatorsForEcu,
 } from './index';
 
 describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
@@ -441,5 +444,449 @@ describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
     const keyParam = db.parameters.find((p) => p.requestHex === '22200E')!;
     const keyDec = decodeDdtParameterValue(keyParam, '62200E01');
     expect(keyDec.displayValue).toBe('key on');
+  });
+
+  it('auto-detects Renolink 1 Mbps / 125k USB adapters, boosts factory 115200 STN via token-based STSBR, and preserves CAN config on fallback', async () => {
+    const createMockUsbTransport = (opts: {
+      nvmBaud: number;
+      isStn: boolean;
+      rejectHostBauds?: number[];
+      failVerifyAtBauds?: number[];
+    }) => {
+      let adapterBaud = opts.nvmBaud;
+      let hostBaud = 115200;
+      let connected = false;
+      let headersOn = false;
+      let echoOn = true;
+      let stcsegrOn = false;
+      let protocol = '0';
+      const sentCommands: string[] = [];
+
+      const handleCommand = async (command: string, allowTokenWithoutPrompt: boolean) => {
+        const cmd = command.trim().toUpperCase();
+        if (hostBaud !== adapterBaud) {
+          throw new Error(`Timeout at ${hostBaud} bps (adapter is at ${adapterBaud} bps)`);
+        }
+        if (opts.failVerifyAtBauds?.includes(hostBaud) && cmd === 'ATI') {
+          throw new Error(`Noise/timeout verifying ATI at ${hostBaud} bps`);
+        }
+        sentCommands.push(cmd);
+        if (cmd === 'ATZ') {
+          adapterBaud = opts.nvmBaud; // ATZ resets RAM baud & ALL AT/ST config to factory defaults
+          headersOn = false;
+          echoOn = true;
+          stcsegrOn = false;
+          protocol = '0';
+          return 'ELM327 v2.3';
+        }
+        if (cmd === 'ATE0') {
+          echoOn = false;
+          return 'OK';
+        }
+        if (cmd === 'ATH1') {
+          headersOn = true;
+          return 'OK';
+        }
+        if (cmd === 'ATSP6') {
+          protocol = '6';
+          return 'OK';
+        }
+        if (cmd === 'STCSEGR 1' || cmd === 'STCSEGT 1') {
+          stcsegrOn = true;
+          return 'OK';
+        }
+        if (cmd === 'ATI') return 'ELM327 v2.3';
+        if (cmd === 'STI') return opts.isStn ? 'STN2255 v5.6.19 (vLinker FS)' : '?';
+        if (cmd === 'ATRV') return '12.6V';
+        if (cmd.startsWith('STSBR ')) {
+          if (!opts.isStn) return '?';
+          const next = parseInt(cmd.slice(6).trim(), 10);
+          adapterBaud = next;
+          // Real STN1110/STN2120 emits "OK\r" at old baud and NEVER emits ">" at old baud!
+          if (!allowTokenWithoutPrompt) {
+            throw new Error(`Timeout waiting for '>' on STSBR (real STN switches before '>')`);
+          }
+          return 'OK';
+        }
+        return 'OK';
+      };
+
+      const transport = {
+        name: 'Mock USB Serial',
+        kind: 'simulator' as const, // avoids 200ms wall-clock sleep in unit tests
+        isConnected: () => connected,
+        listDevices: async () => [],
+        connect: async (c?: { baudRate?: number }) => {
+          connected = true;
+          hostBaud = c?.baudRate ?? 115200;
+          return { id: 'mock-usb', name: 'Mock USB', kind: 'simulator' as const };
+        },
+        disconnect: async () => {
+          connected = false;
+        },
+        getBaudRate: () => hostBaud,
+        setBaudRate: async (b: number) => {
+          if (opts.rejectHostBauds?.includes(b)) {
+            throw new Error(`Unsupported baud ${b}`);
+          }
+          hostBaud = b;
+        },
+        sendRaw: async (command: string) => handleCommand(command, false),
+        sendRawWaitForToken: async (command: string) => handleCommand(command, true),
+      };
+
+      return {
+        transport,
+        sentCommands,
+        getAdapterBaud: () => adapterBaud,
+        getHostBaud: () => hostBaud,
+        getConfigState: () => ({ headersOn, echoOn, stcsegrOn, protocol }),
+      };
+    };
+
+    // 1. Cable already configured for Renolink at 1,000,000 bps in NVM
+    const renolinkMock = createMockUsbTransport({ nvmBaud: 1000000, isStn: true });
+    await renolinkMock.transport.connect({ baudRate: 115200 });
+    const renolinkDriver = new StnDriver(renolinkMock.transport);
+    const renolinkInfo = await renolinkDriver.initialize({ enableFastBaud: true });
+    expect(renolinkInfo.baudRate).toBe(1000000);
+    expect(renolinkInfo.baudAutoUpgraded).toBe(false);
+    expect(renolinkMock.sentCommands.some((c) => c.startsWith('STSBR'))).toBe(false);
+    expect(renolinkMock.sentCommands.some((c) => c.startsWith('STWBR'))).toBe(false);
+    expect(renolinkMock.getConfigState()).toEqual({
+      headersOn: true,
+      echoOn: false,
+      stcsegrOn: true,
+      protocol: '6',
+    });
+
+    // 2. Factory vLinker FS at 115,200 bps -> temporary RAM turbo to 1 Mbps, restored on disconnect
+    const vlinkerMock = createMockUsbTransport({ nvmBaud: 115200, isStn: true });
+    await vlinkerMock.transport.connect({ baudRate: 115200 });
+    const vlinkerDriver = new StnDriver(vlinkerMock.transport);
+    const vlinkerInfo = await vlinkerDriver.initialize({ enableFastBaud: true });
+    expect(vlinkerInfo.baudRate).toBe(1000000);
+    expect(vlinkerInfo.baudAutoUpgraded).toBe(true);
+    expect(vlinkerMock.getAdapterBaud()).toBe(1000000);
+    expect(vlinkerMock.sentCommands).toContain('STSBR 1000000');
+    expect(vlinkerMock.sentCommands.some((c) => c.startsWith('STWBR'))).toBe(false);
+    expect(vlinkerMock.getConfigState()).toEqual({
+      headersOn: true,
+      echoOn: false,
+      stcsegrOn: true,
+      protocol: '6',
+    });
+
+    await vlinkerDriver.restoreDefaultBaudBeforeDisconnect();
+    expect(vlinkerMock.getAdapterBaud()).toBe(115200);
+
+    // 3. Cable configured at 125,000 bps -> auto-detected cleanly
+    const baud125kMock = createMockUsbTransport({ nvmBaud: 125000, isStn: true });
+    await baud125kMock.transport.connect({ baudRate: 115200 });
+    const baud125kDriver = new StnDriver(baud125kMock.transport);
+    const baud125kInfo = await baud125kDriver.initialize({ enableFastBaud: false });
+    expect(baud125kInfo.baudRate).toBe(125000);
+    expect(baud125kMock.getConfigState().protocol).toBe('6');
+
+    // 4. Factory STN where 1 Mbps & 500k fail verification -> reverts cleanly AND STILL applies ATE0/ATH1/ATSP6/STCSEGR 1!
+    const noisyMock = createMockUsbTransport({
+      nvmBaud: 115200,
+      isStn: true,
+      failVerifyAtBauds: [1000000, 500000],
+    });
+    await noisyMock.transport.connect({ baudRate: 115200 });
+    const noisyDriver = new StnDriver(noisyMock.transport);
+    const noisyInfo = await noisyDriver.initialize({ enableFastBaud: true });
+    expect(noisyInfo.baudRate).toBe(115200);
+    expect(noisyInfo.baudAutoUpgraded).toBe(false);
+    expect(noisyMock.getConfigState()).toEqual({
+      headersOn: true,
+      echoOn: false,
+      stcsegrOn: true,
+      protocol: '6',
+    });
+
+    // 5. Factory STN cable on host driver that rejects 1 Mbps -> cleanly falls back to 500 kbps
+    const fallbackMock = createMockUsbTransport({
+      nvmBaud: 115200,
+      isStn: true,
+      rejectHostBauds: [1000000],
+    });
+    await fallbackMock.transport.connect({ baudRate: 115200 });
+    const fallbackDriver = new StnDriver(fallbackMock.transport);
+    const fallbackInfo = await fallbackDriver.initialize({ enableFastBaud: true });
+    expect(fallbackInfo.baudRate).toBe(500000);
+    expect(fallbackInfo.baudAutoUpgraded).toBe(true);
+
+    // 6. Classic ELM327 USB at 38,400 bps (non-STN) -> auto-detected, stays at 38,400 bps
+    const elmMock = createMockUsbTransport({ nvmBaud: 38400, isStn: false });
+    await elmMock.transport.connect({ baudRate: 115200 });
+    const elmDriver = new StnDriver(elmMock.transport);
+    const elmInfo = await elmDriver.initialize({ enableFastBaud: true });
+    expect(elmInfo.isStnChipset).toBe(false);
+    expect(elmInfo.baudRate).toBe(38400);
+    expect(elmInfo.baudAutoUpgraded).toBe(false);
+  });
+
+  it('filters non-fault 0x10/0x40/0x50 UDS bytes and clears PENDIENTE DTCs via single-DTC, KWP 14 FF 00, and OBD-II Mode 04 fallback', async () => {
+    // 1. Non-fault "testNotCompleted" bytes (0x10, 0x40, 0x50) must be ignored while real PENDIENTE (0x04) is kept
+    const m3Sim = new BenchSimulatorTransport({ profile: 'master3_m9t', latencyMs: 0 });
+    await m3Sim.connect();
+    const m3Driver = new StnDriver(m3Sim);
+    await m3Driver.initialize();
+    const m3Uds = new UdsEngine(m3Driver);
+    await m3Uds.selectEcu('7E0', '7E8', 'Master III ECM');
+
+    const origSendRaw = m3Sim.sendRaw.bind(m3Sim);
+    let dtcStore = [
+      '20029209', // P2002-92 ACTIVO (0x09)
+      '04091304', // P0409-13 PENDIENTE (0x04)
+      '01001150', // P0100-11 NOT A FAULT (0x50 = testNotCompleted only)
+    ];
+
+    m3Sim.sendRaw = async (cmd: string, timeoutMs?: number) => {
+      const c = cmd.trim().toUpperCase();
+      if (c.startsWith('1902')) {
+        return `7E85902FF${dtcStore.join('')}`;
+      }
+      if (c === '14040913') {
+        dtcStore = dtcStore.filter((d) => !d.startsWith('040913'));
+        return '7E854';
+      }
+      return origSendRaw(cmd, timeoutMs);
+    };
+
+    const read1 = await m3Uds.readDtcByStatusMask();
+    expect(read1.map((d) => `${d.code}:${d.stateLabel}`)).toEqual([
+      'P2002:ACTIVO',
+      'P0409:PENDIENTE',
+    ]);
+
+    // Targeted pending-only clear deletes P0409-13 without wiping P2002-92
+    const singleRes = await m3Uds.clearDtcsMultiProtocol({
+      isEngineEcm: true,
+      specificDtcHexList: ['040913'],
+      settleDelayMs: 0,
+    });
+    expect(singleRes.cleared).toBe(true);
+    expect(singleRes.methodUsed).toBe('UDS_SINGLE_DTC');
+    expect(singleRes.remainingDtcs.map((d) => d.code)).toEqual(['P2002']);
+
+    // 2. KWP2000-over-CAN fallback (14 FF FF FF rejected with NRC 0x13 -> succeeds with 14 FF 00)
+    let kwpDtcs = ['03011304']; // P0301 PENDIENTE
+    m3Sim.sendRaw = async (cmd: string, timeoutMs?: number) => {
+      const c = cmd.trim().toUpperCase();
+      if (c.startsWith('1902')) return `7E85902FF${kwpDtcs.join('')}`;
+      if (c === '14030113') return '7E87F1431'; // Rejects single-DTC
+      if (c === '14FFFFFF') return '7E87F1413'; // Rejects 4-byte UDS clear
+      if (c === '14FF00') {
+        kwpDtcs = [];
+        return '7E854';
+      }
+      return origSendRaw(cmd, timeoutMs);
+    };
+
+    const kwpRes = await m3Uds.clearDtcsMultiProtocol({
+      isEngineEcm: false,
+      specificDtcHexList: ['030113'],
+      settleDelayMs: 0,
+    });
+    expect(kwpRes.cleared).toBe(true);
+    expect(kwpRes.methodsExecuted).toContain('KWP 14 FF 00');
+    expect(kwpRes.remainingDtcs.length).toBe(0);
+
+    // 3. ECM where 14 FF FF FF returns 54 but PENDIENTE remains -> automatically escalates to OBD-II Mode 04
+    let obdPendingDtcs = ['04200004']; // P0420 PENDIENTE
+    m3Sim.sendRaw = async (cmd: string, timeoutMs?: number) => {
+      const c = cmd.trim().toUpperCase();
+      if (c.startsWith('1902')) return `7E85902FF${obdPendingDtcs.join('')}`;
+      if (c === '14042000') return '7E87F1431';
+      if (c === '14FFFFFF') return '7E854'; // Positive response, but emission pending DTC stays!
+      if (c === '04') {
+        obdPendingDtcs = [];
+        return '7E844';
+      }
+      return origSendRaw(cmd, timeoutMs);
+    };
+
+    const obdRes = await m3Uds.clearDtcsMultiProtocol({
+      isEngineEcm: true,
+      specificDtcHexList: ['042000'],
+      settleDelayMs: 0,
+    });
+    expect(obdRes.cleared).toBe(true);
+    expect(obdRes.methodsExecuted).toContain('OBD-II 04 (7E0)');
+    expect(obdRes.remainingDtcs.length).toBe(0);
+  });
+
+  it('translates French Renault DDT2000 DTC & FTB descriptions to English while leaving English untouched', () => {
+    // Pure English stays untouched
+    expect(translateDtcDescriptionToEnglish('Mass Air Flow Sensor')).toBe('Mass Air Flow Sensor');
+    expect(translateDtcDescriptionToEnglish('circuit short to ground')).toBe('circuit short to ground');
+
+    // Pure French automotive DTCs -> English
+    expect(translateDtcDescriptionToEnglish('Capteur vitesse roue AVD')).toBe(
+      'Front right wheel speed sensor'
+    );
+    expect(translateDtcDescriptionToEnglish('Tension batterie')).toBe('Battery voltage');
+    expect(translateDtcDescriptionToEnglish('Calculateur à changer suite à mise à feu')).toBe(
+      'Control unit replacement required after deployment'
+    );
+    expect(translateDtcDescriptionToEnglish('EEPROM non programmée')).toBe('EEPROM not programmed');
+    expect(translateDtcDescriptionToEnglish('Court-circuit à la masse')).toBe(
+      'Circuit short to ground'
+    );
+    expect(translateDtcDescriptionToEnglish('Circuit ouvert')).toBe('Circuit open');
+    expect(translateDtcDescriptionToEnglish('Vanne EGR')).toBe('EGR valve');
+
+    // Bilingual DDT2000 formats + mojibake
+    expect(
+      translateDtcDescriptionToEnglish('Capteur Exterieur Gauche_Rear_Left_End_Sensor')
+    ).toBe('Rear Left End Sensor');
+    expect(
+      translateDtcDescriptionToEnglish('Sortie pilotage descente lève vitre (Window control down output)')
+    ).toBe('Window control down output');
+    expect(translateDtcDescriptionToEnglish('DI_LEFT_SIDE (Sortie Clignotant gauche)')).toBe(
+      'DI_LEFT_SIDE (Left turn signal output)'
+    );
+    expect(
+      translateDtcDescriptionToEnglish('2 Enrouleurs pyrotechniques avant en sÃ©rie')
+    ).toBe('2 front pyrotechnic retractors in series');
+  });
+
+  it('extracts DDT2000 Output Control actuators and executes EGR & individual cylinder injector 1-4 tests', async () => {
+    const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+<xml xmlns:ddt="http://www-diag.renault.com/2002/ECU">
+<ddt:Target Name="EDC17C42_Test">
+<Function Name="ECM" Address="122"/>
+<CAN BaudRate="500000"><SendId><CANId Value="2016"/></SendId><ReceiveId><CANId Value="2024"/></ReceiveId></CAN>
+<Datas>
+  <Data Name="Output Temporary Control List">
+    <Bits><List>
+      <Item Value="18" Text="EGR flap"/>
+      <Item Value="53" Text="Fuel injector 1"/>
+      <Item Value="99" Text="Wired alternator load output"/>
+    </List></Bits>
+  </Data>
+</Datas>
+<Requests Endian="Big"/>
+</ddt:Target></xml>`;
+
+    const parsed = parseDdt2000EcuXml(sampleXml, 'EDC17C42_Test.xml');
+    expect(parsed.actuators.length).toBe(3);
+    expect(parsed.actuators.find((a) => a.localIdHex === '12')?.startHex).toBe('301200');
+
+    const merged = getActuatorsForEcu('7E0', parsed.actuators);
+    // Built-in EGR (12), Injectors 1..4 (35..38) + extra DDT2000 actuator (63)
+    expect(merged.some((a) => a.localIdHex === '12')).toBe(true);
+    expect(merged.filter((a) => typeof a.cylinderNumber === 'number').length).toBe(4);
+    expect(merged.some((a) => a.localIdHex === '63' && a.source === 'ddt2000')).toBe(true);
+
+    // Execute EGR & Injector 1 cut-off against BenchSimulatorTransport
+    const m3Sim = new BenchSimulatorTransport({ profile: 'master3_m9t', latencyMs: 0 });
+    await m3Sim.connect();
+    const m3Driver = new StnDriver(m3Sim);
+    await m3Driver.initialize();
+    const m3Uds = new UdsEngine(m3Driver);
+    await m3Uds.selectEcu('7E0', '7E8', 'Master III ECM');
+
+    const ctrl = new ActuatorController(m3Uds);
+    const egr = merged.find((a) => a.localIdHex === '12')!;
+    const inj1 = merged.find((a) => a.cylinderNumber === 1)!;
+
+    const egrStart = await ctrl.startActuator(egr);
+    expect(egrStart.statusCode).toBe('running');
+    expect(egrStart.rawResponseHex).toBe('701201');
+
+    const egrPoll1 = await ctrl.pollActuatorStatus(egr);
+    expect(egrPoll1.statusCode).toBe('running');
+    const egrPoll2 = await ctrl.pollActuatorStatus(egr);
+    expect(egrPoll2.statusCode).toBe('completed');
+
+    const injStart = await ctrl.startActuator(inj1);
+    expect(injStart.statusCode).toBe('running');
+    expect(injStart.rawResponseHex).toBe('703501');
+
+    const injStop = await ctrl.stopActuator(inj1);
+    expect(injStop.statusCode).toBe('stopped');
+    expect(injStop.rawResponseHex).toBe('703511');
+  });
+
+  it('identifies Renault Alaskan (D23 / H60A) via 3N6/VSK/8AN VINs, Nissan 21 83 ident, and x60A DDT2000 alias, and filters actuators by vehicle/fuel', async () => {
+    const router = new WmiRouter();
+    for (const vin of ['3N6CD33B5KK123456', 'VSKCTND23U0123456', '8ANBD33F0ML654321']) {
+      const dec = router.resolve(vin);
+      expect(dec.packageId).toBe('renault_dacia');
+      expect(dec.inferredModelHint).toBe('Alaskan (D23)');
+    }
+
+    // Verify DDT2000 project alias D23 -> x60A / N_H60A_*
+    const alaskanHdr = {
+      fileName: 'N_H60A_ECM_COMM_20170612.xml',
+      targetName: 'N_H60A_ECM_COMM_20170612',
+      functionName: 'ECM',
+      txId: '7E0',
+      rxId: '7E8',
+      baudRate: 500000,
+      projects: ['x60A'],
+      autoIdents: [{ diagVersion: '0', supplier: 'FT2', soft: '0000', version: '0000' }],
+    };
+    const matches = matchDdtIndexEntries([alaskanHdr], { txId: '7E0', project: 'D23' });
+    expect(matches.length).toBe(1);
+    expect(matches[0].score).toBeGreaterThanOrEqual(55);
+
+    // Verify NissanIdentification (21 83) decoding when 22 F187 & 21 80 are rejected
+    const sim2 = new BenchSimulatorTransport({ profile: 'master3_m9t', latencyMs: 0 });
+    await sim2.connect();
+    const drv2 = new StnDriver(sim2);
+    await drv2.initialize();
+    const uds2 = new UdsEngine(drv2);
+    await uds2.selectEcu('7E0', '7E8', 'Alaskan ECM');
+    const orig = sim2.sendRaw.bind(sim2);
+    sim2.sendRaw = async (cmd: string, t?: number) => {
+      const c = cmd.trim().toUpperCase();
+      if (['22F187', '22F191', '22F195', '22F188', '22F194', '22F18A', '2180'].includes(c)) {
+        return '7E87F2211';
+      }
+      if (c === '2183') {
+        // 61 83 + "4KV0A" (5B) + diag 0x01 + "FT2" (3B) + "5J00A" (5B) + soft 1234 + ed 5678
+        return '7E86183344B56304101465432354A3030411234567800000000000000';
+      }
+      return orig(cmd, t);
+    };
+    const id2183 = await uds2.readEcuIdentification();
+    expect(id2183.partNumber).toBe('4KV0A');
+    expect(id2183.supplierCode).toBe('FT2');
+    expect(id2183.hardwareNumber).toBe('5J00A');
+    expect(id2183.softwareVersion).toBe('1234_5678');
+
+    // Verify vehicle/fuel actuator filtering
+    const alaskanNissanActs = getActuatorsForEcu('7E0', [], {
+      modelCode: 'D23',
+      hardwareHint: '4KM3B (HW 4KV30) 427',
+    });
+    expect(alaskanNissanActs.find((a) => a.cylinderNumber === 1)?.startHex).toBe('300C2001');
+    expect(alaskanNissanActs.find((a) => a.cylinderNumber === 2)?.startHex).toBe('300C2002');
+    expect(alaskanNissanActs.some((a) => a.id === 'nissan_egr' && a.startHex === '302F2001')).toBe(true);
+
+    // Bosch/Continental YS23 Alaskan still uses Renault 3-byte IDs
+    const alaskanBoschActs = getActuatorsForEcu('7E0', [], {
+      modelCode: 'D23',
+      hardwareHint: 'BOSCH (037)',
+      ddtTargetName: 'SID309_X62',
+    });
+    expect(alaskanBoschActs.some((a) => a.id === 'ecm_egr_flap')).toBe(true);
+    expect(alaskanBoschActs.some((a) => a.id === 'ecm_5th_injector')).toBe(false);
+    expect(alaskanBoschActs.some((a) => a.id === 'ecm_gas_coil_1')).toBe(false);
+
+    const master3Acts = getActuatorsForEcu('7E0', [], { modelCode: 'X62' });
+    expect(master3Acts.some((a) => a.id === 'ecm_5th_injector')).toBe(true);
+    expect(master3Acts.some((a) => a.id === 'ecm_gas_throttle')).toBe(false);
+
+    const loganGasActs = getActuatorsForEcu('7E0', [], { modelCode: 'X52', ddtTargetName: 'EMS3125_H4M' });
+    expect(loganGasActs.some((a) => a.id === 'ecm_gas_throttle')).toBe(true);
+    expect(loganGasActs.some((a) => a.id === 'ecm_gas_coil_1')).toBe(true);
+    expect(loganGasActs.some((a) => a.id === 'ecm_glow_relay')).toBe(false);
+    expect(loganGasActs.some((a) => a.id === 'ecm_vcv')).toBe(false);
   });
 });

@@ -13,6 +13,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type {
+  DecodedDtc,
   EcuDefinition,
   NetworkSweepProgress,
   SweepMode,
@@ -22,7 +23,10 @@ export interface EcuScanStatus {
   scanned: boolean;
   online: boolean;
   dtcCount: number;
+  dtcs?: DecodedDtc[];
   partNumber?: string;
+  supplier?: string;
+  softwareVersion?: string;
   isDynamicDiscovery?: boolean;
   protocolUsed?: 'CAN_500K' | 'KWP2000_KLINE';
 }
@@ -85,7 +89,7 @@ export const EcuTree: React.FC<EcuTreeProps> = ({
       : 0;
 
   return (
-    <aside className="flex flex-col border-b lg:border-b-0 lg:border-r border-renault-border bg-renault-panel/70 lg:w-68 xl:w-72 shrink-0">
+    <aside className="flex flex-col w-full border-b lg:border-b-0 lg:border-r border-renault-border bg-renault-panel lg:w-72 xl:w-80 shrink-0 min-w-0 overflow-hidden">
       <div className="p-3 border-b border-renault-border space-y-2.5">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
@@ -206,14 +210,14 @@ export const EcuTree: React.FC<EcuTreeProps> = ({
                       <button
                         key={ecu.id}
                         onClick={() => onSelectEcu(ecu)}
-                        className={`w-full text-left rounded-lg border px-2.5 py-2 transition ${
+                        className={`w-full text-left rounded-lg border px-3 py-2.5 transition ${
                           active
-                            ? 'border-renault-gold bg-renault-gold/10 text-white'
-                            : 'border-transparent bg-renault-card/50 text-slate-300 hover:border-renault-border hover:bg-renault-card'
+                            ? 'border-renault-gold/80 border-l-4 border-l-renault-gold bg-renault-gold/15 text-white shadow-sm'
+                            : 'border-renault-border/50 bg-renault-card/65 text-slate-200 hover:border-slate-500 hover:bg-renault-card'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <div className="text-xs font-semibold truncate">{ecu.displayName}</div>
                             <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-slate-500">
                               <span>{ecu.txId}/{ecu.rxId}</span>

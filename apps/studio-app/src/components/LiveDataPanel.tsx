@@ -1,15 +1,25 @@
 import React from 'react';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
+  Bookmark,
+  Check,
+  CheckSquare,
   FileCode2,
   LineChart,
   List,
   Pause,
+  Pencil,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
+  Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   LiveDataReader,
@@ -20,6 +30,13 @@ import {
   type LiveReading,
   type UdsEngine,
 } from '@renault-studio/core-uds';
+import {
+  loadCustomParamAliases,
+  makeAliasStorageKey,
+  persistCustomParamAliases,
+  resolveParamDisplay,
+  type CustomAliasMap,
+} from '../services/param_aliases';
 
 interface LiveDataPanelProps {
   ecu: EcuDefinition;
@@ -46,6 +63,35 @@ interface ParamHistory {
 
 const MAX_GRAPH_SAMPLES = 60;
 const DEFAULT_POLL_WINDOW = 15;
+const CUSTOM_LISTS_STORAGE_KEY = 'renault_studio_custom_live_lists_v1';
+
+interface SavedLiveList {
+  id: string;
+  name: string;
+  ecuTxId: string;
+  dataSource: 'ddt' | 'obd';
+  paramIds: string[];
+  updatedAt: number;
+}
+
+function loadSavedLiveLists(): SavedLiveList[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_LISTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedLiveList[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistSavedLiveLists(lists: SavedLiveList[]): void {
+  try {
+    localStorage.setItem(CUSTOM_LISTS_STORAGE_KEY, JSON.stringify(lists));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 const GRAPH_COLORS = [
   '#FFCC00',
   '#38BDF8',
@@ -141,7 +187,7 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
   const [discovering, setDiscovering] = React.useState(false);
   const [streaming, setStreaming] = React.useState(false);
   const [dataSource, setDataSource] = React.useState<'ddt' | 'obd'>('ddt');
-  const [viewMode, setViewMode] = React.useState<'list' | 'graph'>('list');
+  const [viewMode, setViewMode] = React.useState<'list' | 'custom' | 'graph'>('list');
   const [intervalMs, setIntervalMs] = React.useState<number>(350);
   const [searchText, setSearchText] = React.useState('');
   const [selectedCategory, setSelectedCategory] = React.useState<string>('ALL');
@@ -150,6 +196,15 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
 
   const [obdParams, setObdParams] = React.useState<LiveParameterDef[]>([]);
   const [graphIds, setGraphIds] = React.useState<string[]>([]);
+  const [savedLists, setSavedLists] = React.useState<SavedLiveList[]>(() => loadSavedLiveLists());
+  const [activeSavedListId, setActiveSavedListId] = React.useState<string>('');
+  const [savingListName, setSavingListName] = React.useState<string>('');
+  const [showSaveInput, setShowSaveInput] = React.useState<boolean>(false);
+  const [customAliases, setCustomAliases] = React.useState<CustomAliasMap>(() =>
+    loadCustomParamAliases()
+  );
+  const [editingAliasId, setEditingAliasId] = React.useState<string | null>(null);
+  const [editingAliasDraft, setEditingAliasDraft] = React.useState<string>('');
   const [historyMap, setHistoryMap] = React.useState<Record<string, ParamHistory>>({});
   const [hz, setHz] = React.useState<number | null>(null);
 
@@ -181,12 +236,36 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
       setDataSource('ddt');
       setSelectedCategory('ALL');
       setGraphIds([]);
+      setActiveSavedListId('');
+      setViewMode('list');
     } else if (!ddtLoading) {
       setDataSource('obd');
     }
   }, [ddtDb, ddtLoading]);
 
   const activeCatalog = dataSource === 'ddt' && ddtParams.length > 0 ? ddtParams : obdParams;
+
+  const catalogById = React.useMemo(() => {
+    const map = new Map<string, LiveParameterDef>();
+    for (const p of activeCatalog) map.set(p.id, p);
+    return map;
+  }, [activeCatalog]);
+
+  const orderedSelectedParams = React.useMemo(() => {
+    const out: LiveParameterDef[] = [];
+    for (const id of graphIds) {
+      const found = catalogById.get(id);
+      if (found) out.push(found);
+    }
+    return out;
+  }, [graphIds, catalogById]);
+
+  const matchingSavedLists = React.useMemo(() => {
+    const tx = ecu.txId.toUpperCase();
+    return savedLists.filter(
+      (l) => l.ecuTxId.toUpperCase() === tx && l.dataSource === dataSource
+    );
+  }, [savedLists, ecu.txId, dataSource]);
 
   const categories = React.useMemo(() => {
     const counts = new Map<string, number>();
@@ -196,19 +275,54 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
     return Array.from(counts.entries());
   }, [activeCatalog]);
 
+  const getParamDisplay = React.useCallback(
+    (p: LiveParameterDef) => resolveParamDisplay(p, ecu.txId, customAliases),
+    [ecu.txId, customAliases]
+  );
+
+  const handleStartEditAlias = (p: LiveParameterDef, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const resolved = getParamDisplay(p);
+    setEditingAliasId(p.id);
+    setEditingAliasDraft(resolved.displayName);
+  };
+
+  const handleSaveAlias = (p: LiveParameterDef) => {
+    const key = makeAliasStorageKey(ecu.txId, p.id);
+    const trimmed = editingAliasDraft.trim();
+    const next = { ...customAliases };
+    if (!trimmed) {
+      delete next[key];
+    } else {
+      next[key] = trimmed;
+    }
+    setCustomAliases(next);
+    persistCustomParamAliases(next);
+    setEditingAliasId(null);
+    setEditingAliasDraft('');
+  };
+
+  const handleCancelEditAlias = () => {
+    setEditingAliasId(null);
+    setEditingAliasDraft('');
+  };
+
   const filteredList = React.useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return activeCatalog.filter((p) => {
       if (selectedCategory !== 'ALL' && p.category !== selectedCategory) return false;
       if (!q) return true;
+      const disp = resolveParamDisplay(p, ecu.txId, customAliases);
       return (
+        disp.displayName.toLowerCase().includes(q) ||
+        (disp.hint?.toLowerCase().includes(q) ?? false) ||
         p.name.toLowerCase().includes(q) ||
         (p.comment?.toLowerCase().includes(q) ?? false) ||
         p.shortCode.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q)
       );
     });
-  }, [activeCatalog, searchText, selectedCategory]);
+  }, [activeCatalog, searchText, selectedCategory, ecu.txId, customAliases]);
 
   const activeCatalogRef = React.useRef<LiveParameterDef[]>(activeCatalog);
   activeCatalogRef.current = activeCatalog;
@@ -351,7 +465,20 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
     let cancelled = false;
     (async () => {
       const reader = new LiveDataReader(uds);
-      const initialSlice = ddtParams.slice(0, 12);
+      const seedSlice = ddtParams.slice(0, 12);
+      const seedKwp21 = new Set(
+        seedSlice
+          .filter((p) => p.source === 'ddt2000' && p.commandHex.startsWith('21'))
+          .map((p) => p.commandHex)
+      );
+      const initialSlice = [...seedSlice];
+      const seen = new Set(seedSlice.map((p) => p.id));
+      for (const p of ddtParams) {
+        if (!seen.has(p.id) && p.source === 'ddt2000' && seedKwp21.has(p.commandHex)) {
+          initialSlice.push(p);
+          seen.add(p.id);
+        }
+      }
       await reader
         .pollParameters(
           ecu,
@@ -370,12 +497,34 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
   }, [busBusy, connected, dataSource, ddtDb, ddtParams, ecu, mergeReading, uds]);
 
   const resolvePollTargets = (): LiveParameterDef[] => {
-    // If user marked checkboxes, always poll ONLY checked params (super fast in both List & Graph!)
+    // If user marked checkboxes / custom review list, always poll ONLY those params in exact chosen order!
     if (graphIdsRef.current.length > 0) {
-      return activeCatalogRef.current.filter((p) => graphIdsRef.current.includes(p.id));
+      const byId = new Map(activeCatalogRef.current.map((p) => [p.id, p]));
+      const ordered: LiveParameterDef[] = [];
+      for (const id of graphIdsRef.current) {
+        const found = byId.get(id);
+        if (found) ordered.push(found);
+      }
+      if (ordered.length > 0) return ordered;
     }
-    // Otherwise poll up to DEFAULT_POLL_WINDOW currently visible/filtered rows
-    return filteredListRef.current.slice(0, DEFAULT_POLL_WINDOW);
+    // Otherwise poll up to DEFAULT_POLL_WINDOW currently visible/filtered rows,
+    // plus any sibling KWP 21 XX block parameters decoded for free from the same CAN frame!
+    const seed = filteredListRef.current.slice(0, DEFAULT_POLL_WINDOW);
+    const seedKwp21 = new Set(
+      seed
+        .filter((p) => p.source === 'ddt2000' && p.commandHex.startsWith('21'))
+        .map((p) => p.commandHex)
+    );
+    if (seedKwp21.size === 0) return seed;
+    const expanded = [...seed];
+    const seen = new Set(seed.map((p) => p.id));
+    for (const p of activeCatalogRef.current) {
+      if (!seen.has(p.id) && p.source === 'ddt2000' && seedKwp21.has(p.commandHex)) {
+        expanded.push(p);
+        seen.add(p.id);
+      }
+    }
+    return expanded;
   };
 
   const handleStartStreaming = async () => {
@@ -425,8 +574,8 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
   const handleSingleSnapshot = async () => {
     if (!uds || !connected || busBusy || streaming) return;
     const targets =
-      graphIds.length > 0
-        ? activeCatalog.filter((p) => graphIds.includes(p.id))
+      orderedSelectedParams.length > 0
+        ? orderedSelectedParams
         : filteredList.slice(0, 20);
     if (targets.length === 0) return;
 
@@ -443,6 +592,69 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
     setGraphIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
+  };
+
+  const moveSelectedParam = (id: string, direction: -1 | 1) => {
+    setGraphIds((prev) => {
+      const idx = prev.indexOf(id);
+      if (idx < 0) return prev;
+      const targetIdx = idx + direction;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, item);
+      return next;
+    });
+  };
+
+  const handleSaveCustomList = () => {
+    const cleanName = savingListName.trim();
+    if (!cleanName || graphIds.length === 0) return;
+    const newEntry: SavedLiveList = {
+      id: `list_${Date.now()}`,
+      name: cleanName,
+      ecuTxId: ecu.txId.toUpperCase(),
+      dataSource,
+      paramIds: [...graphIds],
+      updatedAt: Date.now(),
+    };
+    const next = [
+      newEntry,
+      ...savedLists.filter(
+        (l) =>
+          !(
+            l.name.toLowerCase() === cleanName.toLowerCase() &&
+            l.ecuTxId === newEntry.ecuTxId &&
+            l.dataSource === newEntry.dataSource
+          )
+      ),
+    ];
+    setSavedLists(next);
+    persistSavedLiveLists(next);
+    setActiveSavedListId(newEntry.id);
+    setSavingListName('');
+    setShowSaveInput(false);
+  };
+
+  const handleLoadCustomList = (listId: string) => {
+    setActiveSavedListId(listId);
+    if (!listId) return;
+    const found = savedLists.find((l) => l.id === listId);
+    if (!found) return;
+    const validIds = found.paramIds.filter((id) => catalogById.has(id));
+    setGraphIds(validIds);
+    if (validIds.length > 0) {
+      setViewMode('custom');
+    }
+  };
+
+  const handleDeleteCustomList = (listId: string) => {
+    const next = savedLists.filter((l) => l.id !== listId);
+    setSavedLists(next);
+    persistSavedLiveLists(next);
+    if (activeSavedListId === listId) {
+      setActiveSavedListId('');
+    }
   };
 
   const handleResetHistory = () => {
@@ -482,7 +694,7 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
     [filteredList, visibleLimit]
   );
 
-  const graphParams = activeCatalog.filter((p) => graphIds.includes(p.id));
+  const graphParams = orderedSelectedParams;
   const controlsDisabled = !connected || busBusy || discovering || ddtLoading;
 
   return (
@@ -511,7 +723,7 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {/* List / Graph Mode Switcher */}
+            {/* List / Custom Review List / Graph Mode Switcher */}
             <div className="inline-flex rounded-lg border border-renault-border bg-renault-slate p-0.5 text-[11px]">
               <button
                 type="button"
@@ -523,27 +735,47 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                 }`}
               >
                 <List className="h-3 w-3" />
-                Lista
+                Todos
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('custom')}
+                disabled={orderedSelectedParams.length === 0 && viewMode !== 'custom'}
+                title={
+                  orderedSelectedParams.length === 0
+                    ? 'Marque parámetros en Todos para armar su lista de revisión personalizada'
+                    : 'Ver solo los parámetros seleccionados en su orden personalizado'
+                }
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 font-semibold transition disabled:opacity-35 ${
+                  viewMode === 'custom'
+                    ? 'bg-emerald-500 text-slate-950'
+                    : orderedSelectedParams.length > 0
+                    ? 'text-emerald-300 hover:bg-emerald-500/15'
+                    : 'text-slate-400'
+                }`}
+              >
+                <CheckSquare className="h-3 w-3" />
+                Mi lista ({orderedSelectedParams.length})
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('graph')}
-                disabled={graphIds.length === 0}
+                disabled={orderedSelectedParams.length === 0}
                 title={
-                  graphIds.length === 0
+                  orderedSelectedParams.length === 0
                     ? 'Marque uno o más parámetros con el checkbox para graficar'
                     : 'Ver parámetros seleccionados en modo gráfico'
                 }
                 className={`inline-flex items-center gap-1 rounded px-2 py-1 font-semibold transition disabled:opacity-35 ${
                   viewMode === 'graph'
                     ? 'bg-renault-gold text-slate-950'
-                    : graphIds.length > 0
+                    : orderedSelectedParams.length > 0
                     ? 'text-renault-gold hover:bg-renault-gold/15'
                     : 'text-slate-400'
                 }`}
               >
                 <LineChart className="h-3 w-3" />
-                Gráfico ({graphIds.length})
+                Gráfico ({orderedSelectedParams.length})
               </button>
             </div>
 
@@ -609,6 +841,8 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                   setDataSource('ddt');
                   setSelectedCategory('ALL');
                   setGraphIds([]);
+                  setActiveSavedListId('');
+                  setViewMode('list');
                 }}
                 className={`rounded px-2 py-0.5 font-semibold transition disabled:opacity-35 ${
                   dataSource === 'ddt' && ddtParams.length > 0
@@ -624,6 +858,8 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                   setDataSource('obd');
                   setSelectedCategory('ALL');
                   setGraphIds([]);
+                  setActiveSavedListId('');
+                  setViewMode('list');
                 }}
                 className={`rounded px-2 py-0.5 font-semibold transition ${
                   dataSource === 'obd' || ddtParams.length === 0
@@ -636,20 +872,50 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
             </div>
 
             {ddtCandidates.length > 0 && onSelectDdtFile ? (
-              <div className="flex items-center gap-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-1 min-w-0">
                 <FileCode2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                 <select
                   aria-label="Seleccionar definición DDT2000 ECU"
                   value={ddtDb?.fileName ?? ''}
                   onChange={(e) => onSelectDdtFile(e.target.value)}
-                  className="max-w-[230px] truncate rounded border border-renault-border bg-renault-slate px-2 py-0.5 font-mono text-[10px] text-emerald-200 focus:border-renault-gold focus:outline-none"
+                  title={
+                    ddtCandidates[0]
+                      ? `Sugerida: ${ddtCandidates[0].entry.targetName} (${ddtCandidates[0].compatibilityPct}% · ${ddtCandidates[0].matchReason})`
+                      : undefined
+                  }
+                  className="max-w-[270px] truncate rounded border border-renault-border bg-renault-slate px-2 py-0.5 font-mono text-[10px] text-emerald-200 focus:border-renault-gold focus:outline-none"
                 >
-                  {ddtCandidates.map((c) => (
-                    <option key={c.entry.fileName} value={c.entry.fileName}>
-                      {c.entry.targetName}
+                  <optgroup label="★ Sugerida (mayor compatibilidad)">
+                    <option value={ddtCandidates[0].entry.fileName}>
+                      ★ {ddtCandidates[0].entry.targetName} ({ddtCandidates[0].compatibilityPct ?? 90}%)
                     </option>
-                  ))}
+                  </optgroup>
+                  {ddtCandidates.length > 1 && (
+                    <optgroup label={`Otras listas disponibles (${ddtCandidates.length - 1})`}>
+                      {ddtCandidates.slice(1).map((c) => (
+                        <option key={c.entry.fileName} value={c.entry.fileName}>
+                          {c.entry.targetName} ({c.compatibilityPct ?? Math.round((c.score / 150) * 100)}%)
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
+                {ddtDb?.fileName === ddtCandidates[0].entry.fileName ? (
+                  <span
+                    title={`Mayor compatibilidad: ${ddtCandidates[0].matchReason}`}
+                    className="rounded bg-emerald-500/15 border border-emerald-500/35 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300"
+                  >
+                    ★ Sugerida
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onSelectDdtFile(ddtCandidates[0].entry.fileName)}
+                    className="rounded border border-emerald-500/30 bg-slate-800 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                  >
+                    Usar sugerida
+                  </button>
+                )}
               </div>
             ) : ddtDb ? (
               <span className="font-mono text-[10px] text-emerald-300 truncate max-w-[220px]">
@@ -690,23 +956,36 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                   type="text"
                   value={searchText}
                   onChange={(e) => setSearchText(e.target.value)}
-                  placeholder="Buscar parámetro (ej: rail, coolant, speed, 2001, DPF, EGR...)"
+                  placeholder="Buscar por alias, nombre o código (ej: ATF, OSS, P0720, solenoide, 21 01...)"
                   className="w-full rounded-lg border border-renault-border bg-renault-slate py-1 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-renault-gold focus:outline-none"
                 />
               </div>
-              <div className="flex items-center gap-2 text-[11px] text-slate-400">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                 <span>
-                  {graphIds.length > 0
-                    ? `Sondeando ${graphIds.length} marcados`
+                  {orderedSelectedParams.length > 0
+                    ? `${orderedSelectedParams.length} en tu lista`
                     : `Mostrando ${filteredList.length}`}
                 </span>
-                {graphIds.length > 0 && (
-                  <button
-                    onClick={() => setGraphIds([])}
-                    className="text-slate-300 hover:text-white underline"
-                  >
-                    Limpiar
-                  </button>
+                {orderedSelectedParams.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('custom')}
+                      className="rounded-md bg-emerald-500/20 border border-emerald-500/40 px-2 py-0.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                    >
+                      Ver solo mi lista ({orderedSelectedParams.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGraphIds([]);
+                        setActiveSavedListId('');
+                      }}
+                      className="text-slate-300 hover:text-white underline"
+                    >
+                      Limpiar
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -743,6 +1022,99 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
           </div>
         )}
 
+        {/* Saved Custom Lists Bar (visible when in Custom view or when saved lists exist for this ECU) */}
+        {(viewMode === 'custom' || matchingSavedLists.length > 0) && activeCatalog.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-renault-border/70 bg-renault-slate/70 px-2.5 py-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Bookmark className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+              <select
+                aria-label="Cargar lista de revisión guardada"
+                value={activeSavedListId}
+                onChange={(e) => handleLoadCustomList(e.target.value)}
+                className="rounded border border-renault-border bg-renault-card px-2 py-0.5 text-[11px] text-slate-200 focus:border-emerald-400 focus:outline-none"
+              >
+                <option value="">
+                  {matchingSavedLists.length > 0
+                    ? `Listas guardadas (${matchingSavedLists.length})...`
+                    : 'Sin listas guardadas para esta ECU'}
+                </option>
+                {matchingSavedLists.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name} ({l.paramIds.length})
+                  </option>
+                ))}
+              </select>
+              {activeSavedListId && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteCustomList(activeSavedListId)}
+                  title="Eliminar lista guardada seleccionada"
+                  className="rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {showSaveInput ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={savingListName}
+                    onChange={(e) => setSavingListName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSaveCustomList();
+                      if (e.key === 'Escape') setShowSaveInput(false);
+                    }}
+                    placeholder="Nombre (ej. Inyección)"
+                    autoFocus
+                    className="w-40 rounded border border-emerald-500/50 bg-renault-card px-2 py-0.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSaveCustomList}
+                    disabled={!savingListName.trim()}
+                    className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-0.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+                  >
+                    <Save className="h-3 w-3" />
+                    Guardar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSaveInput(false)}
+                    className="rounded p-0.5 text-slate-400 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                orderedSelectedParams.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSaveInput(true)}
+                    className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                  >
+                    <Save className="h-3 w-3" />
+                    Guardar lista
+                  </button>
+                )
+              )}
+
+              {viewMode === 'custom' && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode('list')}
+                  className="inline-flex items-center gap-1 rounded border border-renault-border bg-renault-card px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:border-renault-gold/60"
+                >
+                  <Plus className="h-3 w-3" />
+                  Agregar / Editar
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200">
             {errorMsg}
@@ -764,9 +1136,9 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
         </div>
       ) : viewMode === 'list' ? (
         /* COMPLETE LIVE DATA CHECKLIST */
-        <div className="max-h-[540px] overflow-y-auto">
+        <div className="max-h-[calc(100vh-250px)] min-h-[360px] overflow-y-auto">
           <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 z-10 bg-[#0F1623] text-[10px] uppercase tracking-wider text-slate-400 border-b border-renault-border">
+            <thead className="sticky top-0 z-10 bg-renault-card text-[10px] font-bold uppercase tracking-wider text-slate-300 border-b border-renault-border">
               <tr>
                 <th className="w-9 px-3 py-2 text-center">Sel.</th>
                 <th className="px-2 py-2">Parámetro</th>
@@ -799,25 +1171,103 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                       onClick={() => toggleGraphParam(param.id)}
                       className={`cursor-pointer transition ${
                         checked
-                          ? 'bg-renault-gold/10 hover:bg-renault-gold/15'
-                          : 'hover:bg-slate-800/40'
+                          ? 'bg-renault-gold/15 hover:bg-renault-gold/20'
+                          : 'even:bg-white/[0.025] hover:bg-slate-700/40'
                       }`}
                     >
-                      <td className="px-3 py-2 text-center" onClick={(e) => e.stopPropagation()}>
+                      <td className="px-3 py-2.5 text-center" onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           checked={checked}
                           onChange={() => toggleGraphParam(param.id)}
                           aria-label={`Seleccionar ${param.name} para graficar`}
-                          className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 accent-renault-gold cursor-pointer"
+                          className="h-4 w-4 rounded border-slate-500 bg-slate-800 accent-renault-gold cursor-pointer"
                         />
                       </td>
-                      <td className="px-2 py-2">
-                        <div className="font-medium text-slate-100 leading-tight">{param.name}</div>
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
-                          <span className="font-mono text-amber-300/80">{param.shortCode}</span>
-                          <span>· {param.category}</span>
-                        </div>
+                      <td className="px-2.5 py-2.5 group">
+                        {(() => {
+                          const disp = getParamDisplay(param);
+                          const isEditing = editingAliasId === param.id;
+                          return (
+                            <>
+                              <div className="flex items-center gap-1.5">
+                                {checked && (
+                                  <span className="rounded bg-emerald-500/20 border border-emerald-500/40 px-1 py-0.2 font-mono text-[9px] font-bold text-emerald-300 shrink-0">
+                                    #{graphIds.indexOf(param.id) + 1}
+                                  </span>
+                                )}
+                                {isEditing ? (
+                                  <div
+                                    className="flex flex-1 items-center gap-1"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <input
+                                      type="text"
+                                      value={editingAliasDraft}
+                                      onChange={(e) => setEditingAliasDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') handleSaveAlias(param);
+                                        if (e.key === 'Escape') handleCancelEditAlias();
+                                      }}
+                                      placeholder="Alias (vacío = predeterminado)"
+                                      autoFocus
+                                      className="flex-1 min-w-0 rounded border border-renault-gold/60 bg-slate-950 px-1.5 py-0.5 text-xs text-white focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSaveAlias(param)}
+                                      title="Guardar alias"
+                                      className="rounded bg-emerald-500/20 p-0.5 text-emerald-300 hover:bg-emerald-500/30"
+                                    >
+                                      <Check className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={handleCancelEditAlias}
+                                      title="Cancelar"
+                                      className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <span className="font-semibold text-[#F3F6FA] leading-snug">
+                                      {disp.displayName}
+                                    </span>
+                                    {disp.isCustom && (
+                                      <span className="rounded bg-sky-500/15 px-1 text-[9px] font-semibold text-sky-300 shrink-0">
+                                        alias
+                                      </span>
+                                    )}
+                                    {disp.hint && (
+                                      <span className="rounded bg-amber-500/15 px-1 text-[9px] font-mono text-amber-300 shrink-0">
+                                        {disp.hint}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={(e) => handleStartEditAlias(param, e)}
+                                      title="Editar alias de este parámetro"
+                                      className="ml-auto rounded p-1 text-slate-400 opacity-50 group-hover:opacity-100 hover:bg-slate-700 hover:text-renault-gold transition shrink-0"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                                <span className="font-mono text-amber-300/80">{param.shortCode}</span>
+                                <span>· {param.category}</span>
+                                {disp.displayName !== disp.originalName && (
+                                  <span className="truncate max-w-[260px] font-mono text-[9px] text-slate-500/80" title={disp.originalName}>
+                                    · {disp.originalName}
+                                  </span>
+                                )}
+                              </div>
+                            </>
+                          );
+                        })()}
                       </td>
                       <td className="px-3 py-2 text-right whitespace-nowrap">
                         {hist?.errorText && hist.reading.displayValue === '--' ? (
@@ -826,11 +1276,11 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                           </span>
                         ) : (
                           <>
-                            <span className="font-mono text-sm font-bold text-white tabular-nums">
+                            <span className="font-mono text-base font-extrabold text-white tabular-nums">
                               {hist?.reading.displayValue ?? '--'}
                             </span>
                             {param.unit && (
-                              <span className="ml-1 text-[11px] font-semibold text-renault-gold">
+                              <span className="ml-1 text-xs font-bold text-renault-gold">
                                 {param.unit}
                               </span>
                             )}
@@ -860,9 +1310,181 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
             </div>
           )}
         </div>
+      ) : viewMode === 'custom' ? (
+        /* CUSTOM ORDERED REVIEW LIST (ONLY SELECTED PARAMETERS) */
+        <div className="max-h-[calc(100vh-250px)] min-h-[360px] overflow-y-auto">
+          {orderedSelectedParams.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500 space-y-2">
+              <p>Tu lista de revisión personalizada está vacía.</p>
+              <button
+                type="button"
+                onClick={() => setViewMode('list')}
+                className="inline-flex items-center gap-1 rounded-lg bg-renault-gold px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-yellow-300"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Elegir parámetros
+              </button>
+            </div>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-renault-card text-[10px] font-bold uppercase tracking-wider text-slate-300 border-b border-renault-border">
+                <tr>
+                  <th className="w-16 px-2.5 py-2 text-center">Orden</th>
+                  <th className="px-2 py-2">Parámetro seleccionado</th>
+                  <th className="px-3 py-2 text-right">Valor</th>
+                  <th className="hidden sm:table-cell px-3 py-2 text-right">Mín / Máx</th>
+                  <th className="w-8 px-2 py-2 text-center" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-renault-border/40">
+                {orderedSelectedParams.map((param, idx) => {
+                  const hist = historyMap[param.id];
+                  const dec = param.decimals ?? 0;
+                  const fmtBound = (n: number | null | undefined) =>
+                    n === null || n === undefined
+                      ? '--'
+                      : dec === 0
+                      ? Math.round(n).toString()
+                      : n.toFixed(dec);
+
+                  return (
+                    <tr key={param.id} className="bg-emerald-500/[0.03] hover:bg-emerald-500/[0.08] transition">
+                      <td className="px-2 py-2">
+                        <div className="flex items-center justify-center gap-0.5">
+                          <span className="w-4 text-center font-mono text-[10px] font-bold text-emerald-300">
+                            {idx + 1}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => moveSelectedParam(param.id, -1)}
+                            disabled={idx === 0}
+                            title="Subir"
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-20"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => moveSelectedParam(param.id, 1)}
+                            disabled={idx === orderedSelectedParams.length - 1}
+                            title="Bajar"
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-20"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </td>
+                      <td className="px-2 py-2 group">
+                        {(() => {
+                          const disp = getParamDisplay(param);
+                          const isEditing = editingAliasId === param.id;
+                          return (
+                            <>
+                              {isEditing ? (
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="text"
+                                    value={editingAliasDraft}
+                                    onChange={(e) => setEditingAliasDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') handleSaveAlias(param);
+                                      if (e.key === 'Escape') handleCancelEditAlias();
+                                    }}
+                                    placeholder="Alias (vacío = predeterminado)"
+                                    autoFocus
+                                    className="flex-1 min-w-0 rounded border border-renault-gold/60 bg-slate-950 px-1.5 py-0.5 text-xs text-white focus:outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveAlias(param)}
+                                    className="rounded bg-emerald-500/20 p-0.5 text-emerald-300 hover:bg-emerald-500/30"
+                                  >
+                                    <Check className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={handleCancelEditAlias}
+                                    className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-semibold text-white leading-tight">
+                                    {disp.displayName}
+                                  </span>
+                                  {disp.hint && (
+                                    <span className="rounded bg-amber-500/15 px-1 text-[9px] font-mono text-amber-300 shrink-0">
+                                      {disp.hint}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleStartEditAlias(param, e)}
+                                    title="Editar alias"
+                                    className="ml-auto rounded p-0.5 text-slate-600 opacity-0 group-hover:opacity-100 hover:bg-slate-800 hover:text-renault-gold transition shrink-0"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              )}
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                                <span className="font-mono text-amber-300/80">{param.shortCode}</span>
+                                <span>· {param.category}</span>
+                                {disp.displayName !== disp.originalName && (
+                                  <span className="truncate max-w-[260px] font-mono text-[9px] text-slate-500/80" title={disp.originalName}>
+                                    · {disp.originalName}
+                                  </span>
+                                )}
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </td>
+                      <td className="px-3 py-2 text-right whitespace-nowrap">
+                        {hist?.errorText && hist.reading.displayValue === '--' ? (
+                          <span className="font-mono text-[10px] text-amber-400/90">
+                            {hist.errorText}
+                          </span>
+                        ) : (
+                          <>
+                            <span className="font-mono text-base font-bold text-emerald-200 tabular-nums">
+                              {hist?.reading.displayValue ?? '--'}
+                            </span>
+                            {param.unit && (
+                              <span className="ml-1 text-[11px] font-semibold text-renault-gold">
+                                {param.unit}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </td>
+                      <td className="hidden sm:table-cell px-3 py-2 text-right font-mono text-[10px] text-slate-400 whitespace-nowrap">
+                        {param.numeric
+                          ? `${fmtBound(hist?.min)} / ${fmtBound(hist?.max)}`
+                          : hist?.reading.rawHex || '--'}
+                      </td>
+                      <td className="px-2 py-2 text-center">
+                        <button
+                          type="button"
+                          onClick={() => toggleGraphParam(param.id)}
+                          title="Quitar de mi lista"
+                          className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
       ) : (
         /* REAL-TIME GRAPH MODE FOR CHECKED PARAMETERS */
-        <div className="p-3.5 space-y-3 max-h-[540px] overflow-y-auto">
+        <div className="p-3.5 space-y-3 max-h-[calc(100vh-250px)] min-h-[360px] overflow-y-auto">
           {graphParams.length === 0 ? (
             <div className="py-8 text-center text-xs text-slate-500">
               No hay parámetros marcados. Vuelva a <strong>Lista</strong> y seleccione los sensores a graficar.
@@ -882,7 +1504,9 @@ export const LiveDataPanel: React.FC<LiveDataPanelProps> = ({
                         className="h-2.5 w-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: color }}
                       />
-                      <span className="text-xs font-bold text-white truncate">{param.name}</span>
+                      <span className="text-xs font-bold text-white truncate">
+                        {getParamDisplay(param).displayName}
+                      </span>
                       <span className="font-mono text-[10px] text-slate-500 shrink-0">
                         {param.shortCode}
                       </span>

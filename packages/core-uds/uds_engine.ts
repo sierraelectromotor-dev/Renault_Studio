@@ -22,6 +22,8 @@ export const UdsSession = {
   Programming: 0x02,
   ExtendedDiagnostic: 0x03,
   SafetySystem: 0x04,
+  /** KWP2000 / Nissan-platform (Renault Alaskan H60A/D23) default diagnostic session */
+  KwpDefault: 0x81,
   RenaultSupplier: 0xc0,
   RenaultAfterSales: 0xfa,
 } as const;
@@ -80,7 +82,10 @@ export const UDS_SERVICE_NAMES: Record<number, string> = {
   0x22: 'ReadDataByIdentifier',
   0x27: 'SecurityAccess',
   0x2e: 'WriteDataByIdentifier',
+  0x2f: 'InputOutputControlByIdentifier',
+  0x30: 'OutputControl',
   0x31: 'RoutineControl',
+  0x32: 'StopRoutineByLocalIdentifier',
   0x3e: 'TesterPresent',
 };
 
@@ -150,10 +155,14 @@ const RENAULT_SUPPLIER_CODES: Record<string, string> = {
   '369': 'JTEKT',
   A34: 'MAGNETI MARELLI',
   A53: 'CONTINENTAL',
+  FT2: 'NISSAN / ALLIANCE (FT2)',
+  '139': 'HITACHI / NISSAN',
+  '278': 'DENSO',
+  '427': 'DENSO / NISSAN',
 };
 
 const KNOWN_RENAULT_WMIS = new Set([
-  'VF1', 'VF6', 'VN1', 'UU1', '9FB', '8A1', '93Y', 'VS5', 'X7L', 'KNM', '3N6', 'MNT', 'VFA',
+  'VF1', 'VF6', 'VN1', 'UU1', '9FB', '8A1', '8AN', '93Y', 'VS5', 'VSK', 'X7L', 'KNM', '3N6', 'MNT', 'VFA',
   'JN1', 'SJN', 'VF3', 'VF7', 'WVW',
 ]);
 
@@ -236,6 +245,25 @@ function decodeRenaultField5Bytes(hex10: string): string {
   const allPrintable = bytes.length === 5 && bytes.every((b) => b >= 0x20 && b <= 0x7e);
   return allPrintable ? hexToPrintableAscii(hex10) : hex10.toUpperCase();
 }
+
+export interface ClearDtcsOptions {
+  /** Whether the active ECU is the Engine ECM (enables OBD-II Mode 04 / 7DF fallback for pending codes) */
+  isEngineEcm?: boolean;
+  /** Optional list of specific 3-byte UDS DTC hex codes (e.g. ['200292']) to try clearing individually first */
+  specificDtcHexList?: string[];
+  /** Delay in ms after clear command so ECU commits EEPROM/RAM before re-reading (default: 250ms, 0 on simulator) */
+  settleDelayMs?: number;
+}
+
+export interface ClearDtcsResult {
+  cleared: boolean;
+  methodUsed: 'UDS_SINGLE_DTC' | 'UDS_14FFFFFF' | 'KWP_14FF00' | 'OBD2_MODE04' | 'COMBINED';
+  methodsExecuted: string[];
+  remainingDtcs: DecodedDtc[];
+}
+
+/** ISO 14229-1 bitmask of actual fault indicators (excludes 0x10 & 0x40 "testNotCompleted" non-fault bits) */
+export const UDS_REAL_FAULT_STATUS_MASK = 0xaf;
 
 export interface UdsRoutineResult {
   subfunction: UdsRoutineSubfunctionCode;
@@ -323,6 +351,7 @@ export class UdsEngine {
   private logListeners = new Set<(entry: UdsLogEntry) => void>();
   private logSeq = 0;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  private useKwpTesterPresent01 = false;
 
   constructor(private readonly driver: StnDriver) {}
 
@@ -375,6 +404,7 @@ export class UdsEngine {
     await this.driver.configureCanChannel({ txId: normTx, rxId: normRx });
     this.activeEcu = { name, txId: normTx, rxId: normRx };
     this.activeSession = UdsSession.Default;
+    this.useKwpTesterPresent01 = false;
     this.emitLog('INFO', 'ChannelSelect', `${normTx}->${normRx}`, `Canal CAN configurado para ${name} (TX ${normTx} / RX ${normRx})`);
   }
 
@@ -473,14 +503,220 @@ export class UdsEngine {
     return resp;
   }
 
-  /** Service 0x14 - ClearDiagnosticInformation (default FFFFFF = all DTC groups) */
+  /**
+   * Service 0x14 - ClearDiagnosticInformation.
+   * Supports 3-byte UDS group/DTC (`FFFFFF` or specific 3-byte DTC) with automatic
+   * KWP2000 2-byte group fallback (`14 FF 00`) for Renault KWP2000-over-CAN modules.
+   */
   async clearDiagnosticInformation(groupHex = 'FFFFFF'): Promise<string> {
-    const group = groupHex.replace(/\s+/g, '').toUpperCase().padStart(6, '0');
-    return this.sendService(`14${group}`);
+    const clean = groupHex.replace(/\s+/g, '').toUpperCase();
+    // Allow explicit 2-byte KWP group (4 hex chars like 'FF00') or standard 3-byte UDS group/DTC (6 hex chars)
+    const group = clean.length === 4 ? clean : clean.padStart(6, '0');
+    try {
+      return await this.sendService(`14${group}`);
+    } catch (err) {
+      if (
+        group === 'FFFFFF' &&
+        err instanceof UdsNegativeResponseError &&
+        (err.nrc === 0x11 || err.nrc === 0x12 || err.nrc === 0x13 || err.nrc === 0x31)
+      ) {
+        return this.sendService('14FF00');
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Robust multi-protocol DTC clearing for Renault/Dacia ECUs (Active, Memorized, and Pending DTCs):
+   * 1. If `specificDtcHexList` is provided (e.g. clearing only PENDIENTE DTCs), attempts targeted
+   *    ISO 14229-1 single-DTC clear (`14 <3B DTC>`) first.
+   * 2. Falls back to group clear (`14 FF FF FF` -> KWP2000 `14 FF 00`) trying Renault session `10 C0`,
+   *    Extended `10 03`, and Default `10 01` if a session rejects `0x14`.
+   * 3. For Engine ECMs (`isEngineEcm`), also executes OBD-II Mode `04` (physical + `7DF` broadcast)
+   *    whenever `0x14` fails OR when pending emission codes remain after `0x14`.
+   * 4. Waits briefly for ECU NVM commit before re-reading DTCs.
+   */
+  async clearDtcsMultiProtocol(options?: ClearDtcsOptions): Promise<ClearDtcsResult> {
+    const isSim = this.driver.getTransport().kind === 'simulator';
+    const settleMs = options?.settleDelayMs ?? (isSim ? 0 : 280);
+    const savedEcu = this.getActiveEcu();
+    const isKwpChannel = this.driver.getProtocolMode() === 'kwp2000_fast';
+    const isEcm = options?.isEngineEcm ?? savedEcu.txId === '7E0';
+    const methodsExecuted: string[] = [];
+
+    const waitSettle = async () => {
+      if (settleMs > 0) {
+        await new Promise((r) => setTimeout(r, settleMs));
+      }
+    };
+
+    const reselectIfNeeded = async () => {
+      if (isKwpChannel) return;
+      if (this.activeEcu.txId !== savedEcu.txId || this.activeEcu.rxId !== savedEcu.rxId) {
+        await this.selectEcu(savedEcu.txId, savedEcu.rxId, savedEcu.name);
+      }
+    };
+
+    const tryEnterClearSession = async () => {
+      for (const sess of [UdsSession.RenaultSupplier, UdsSession.ExtendedDiagnostic]) {
+        try {
+          await this.diagnosticSessionControl(sess);
+          return;
+        } catch {
+          // Try next session
+        }
+      }
+    };
+
+    // Phase 1: Try targeted single-DTC UDS clear if caller requested specific DTCs (e.g. pending-only)
+    const specificList = (options?.specificDtcHexList ?? [])
+      .map((h) => h.replace(/\s+/g, '').toUpperCase())
+      .filter((h) => /^[0-9A-F]{6}$/.test(h));
+
+    if (specificList.length > 0 && !isKwpChannel) {
+      await tryEnterClearSession();
+      let allSingleSucceeded = true;
+      for (const dtcHex of specificList) {
+        try {
+          await this.sendService(`14${dtcHex}`);
+          methodsExecuted.push(`UDS 14 ${dtcHex}`);
+        } catch {
+          allSingleSucceeded = false;
+          break;
+        }
+      }
+
+      if (allSingleSucceeded) {
+        await waitSettle();
+        const afterSingle = await this.readDtcByStatusMask(UDS_REAL_FAULT_STATUS_MASK).catch(() => []);
+        const stillPresent = afterSingle.some((d) => specificList.includes(d.rawHex.toUpperCase()));
+        if (!stillPresent) {
+          return {
+            cleared: true,
+            methodUsed: 'UDS_SINGLE_DTC',
+            methodsExecuted,
+            remainingDtcs: afterSingle,
+          };
+        }
+      }
+    }
+
+    // Phase 2: Full group clear (UDS 14 FF FF FF / KWP2000 14 FF 00) across sessions
+    let lastError: unknown = null;
+    let groupCleared = false;
+
+    const tryGroupClearInCurrentSession = async (): Promise<'UDS_14FFFFFF' | 'KWP_14FF00' | null> => {
+      if (isKwpChannel) {
+        try {
+          await this.sendService('14FF00');
+          methodsExecuted.push('KWP 14 FF 00');
+          return 'KWP_14FF00';
+        } catch (err) {
+          lastError = err;
+          return null;
+        }
+      }
+      try {
+        await this.sendService('14FFFFFF');
+        methodsExecuted.push('UDS 14 FF FF FF');
+        return 'UDS_14FFFFFF';
+      } catch (err) {
+        lastError = err;
+        if (
+          err instanceof UdsNegativeResponseError &&
+          (err.nrc === 0x11 || err.nrc === 0x12 || err.nrc === 0x13 || err.nrc === 0x31)
+        ) {
+          try {
+            await this.sendService('14FF00');
+            methodsExecuted.push('KWP 14 FF 00');
+            return 'KWP_14FF00';
+          } catch (kwpErr) {
+            lastError = kwpErr;
+          }
+        }
+        return null;
+      }
+    };
+
+    let primaryMethod: ClearDtcsResult['methodUsed'] = 'UDS_14FFFFFF';
+
+    await tryEnterClearSession();
+    const res1 = await tryGroupClearInCurrentSession();
+    if (res1) {
+      groupCleared = true;
+      primaryMethod = res1;
+    } else if (!isKwpChannel) {
+      // Some Renault modules reject 0x14 inside 10 C0 / 10 03 and only accept it in Default Session (10 01)
+      try {
+        await this.diagnosticSessionControl(UdsSession.Default);
+      } catch {
+        // Ignore session switch error
+      }
+      const res2 = await tryGroupClearInCurrentSession();
+      if (res2) {
+        groupCleared = true;
+        primaryMethod = res2;
+      }
+    }
+
+    if (groupCleared) {
+      await waitSettle();
+    }
+
+    let remaining = groupCleared
+      ? await this.readDtcByStatusMask(UDS_REAL_FAULT_STATUS_MASK).catch(() => [])
+      : [];
+
+    // Phase 3: On Engine ECM (7E0), run OBD-II Mode 04 if UDS/KWP clear failed OR if PENDIENTE codes still remain
+    const hasPendingRemaining = remaining.some((d) => d.stateLabel === 'PENDIENTE');
+    if (isEcm && !isKwpChannel && (!groupCleared || hasPendingRemaining)) {
+      let obdCleared = false;
+      try {
+        await this.diagnosticSessionControl(UdsSession.Default).catch(() => undefined);
+        await this.sendService('04', 3500, 1);
+        methodsExecuted.push('OBD-II 04 (7E0)');
+        obdCleared = true;
+      } catch (obdErr) {
+        if (!lastError) lastError = obdErr;
+        // Try standard functional broadcast 7DF Mode 04 (clears pending Mode 07 emission DTCs)
+        try {
+          await this.selectObd2Broadcast();
+          await this.sendService('04', 3500, 1);
+          methodsExecuted.push('OBD-II 04 (7DF)');
+          obdCleared = true;
+        } catch (bcastErr) {
+          if (!lastError) lastError = bcastErr;
+        } finally {
+          await reselectIfNeeded().catch(() => undefined);
+        }
+      }
+
+      if (obdCleared) {
+        await waitSettle();
+        remaining = await this.readDtcByStatusMask(UDS_REAL_FAULT_STATUS_MASK).catch(() => []);
+        if (!groupCleared) {
+          groupCleared = true;
+          primaryMethod = 'OBD2_MODE04';
+        } else {
+          primaryMethod = 'COMBINED';
+        }
+      }
+    }
+
+    if (!groupCleared) {
+      throw lastError ?? new Error('La ECU rechazó el borrado de códigos de falla.');
+    }
+
+    return {
+      cleared: true,
+      methodUsed: methodsExecuted.length > 1 ? 'COMBINED' : primaryMethod,
+      methodsExecuted,
+      remainingDtcs: remaining,
+    };
   }
 
   /** Service 0x19 02 - ReadDTCInformation (with automatic KWP2000 0x17 FF 00 fallback for Master III/II) */
-  async readDtcByStatusMask(statusMask = 0xff): Promise<DecodedDtc[]> {
+  async readDtcByStatusMask(statusMask = UDS_REAL_FAULT_STATUS_MASK): Promise<DecodedDtc[]> {
     const maskHex = (statusMask & 0xff).toString(16).toUpperCase().padStart(2, '0');
     let resp: string;
     try {
@@ -490,7 +726,16 @@ export class UdsEngine {
       if (err instanceof UdsNegativeResponseError && (err.nrc === 0x11 || err.nrc === 0x12)) {
         return this.readKwp2000Dtcs();
       }
-      throw err;
+      // If a strict ECU rejects 0xAF, retry with 0xFF and filter non-fault bits client-side
+      if (
+        statusMask !== 0xff &&
+        err instanceof UdsNegativeResponseError &&
+        (err.nrc === 0x31 || err.nrc === 0x12)
+      ) {
+        resp = await this.sendService('1902FF');
+      } else {
+        throw err;
+      }
     }
     // Response: 59 02 <AvailabilityMask:1B> [<DTCHigh:1B><DTCMid:1B><FTB:1B><Status:1B>]*
     const body = resp.slice(6);
@@ -502,6 +747,12 @@ export class UdsEngine {
       const b2 = parseInt(chunk.slice(2, 4), 16);
       const ftb = parseInt(chunk.slice(4, 6), 16);
       const statusByte = parseInt(chunk.slice(6, 8), 16);
+
+      // Ignore ISO 14229-1 "testNotCompleted" only bytes (0x10 / 0x40 / 0x50 / 0x00) — they are NOT faults
+      // and are intentionally set by the ECU right after Service 0x14 ClearDiagnosticInformation!
+      if ((statusByte & UDS_REAL_FAULT_STATUS_MASK) === 0) {
+        continue;
+      }
 
       const { code, ftbHex } = decodeIso15031Dtc(b1, b2, ftb);
       const status = decodeDtcStatus(statusByte);
@@ -621,14 +872,18 @@ export class UdsEngine {
       if (r3) return r3;
     }
 
-    // 4. Some Renault modules require entering 10 C0 (Supplier/AfterSales) or 10 03 before reading VIN
-    for (const sess of [UdsSession.RenaultSupplier, UdsSession.ExtendedDiagnostic]) {
+    // 4. Some Renault/Nissan (Alaskan H60A) modules require entering 10 C0, 10 03, or 10 81 before reading VIN
+    for (const sess of [UdsSession.RenaultSupplier, UdsSession.ExtendedDiagnostic, UdsSession.KwpDefault]) {
       try {
         await this.diagnosticSessionControl(sess);
-        const retryUds = await tryRead22F190();
-        if (retryUds) return retryUds;
         const retryKwp = await tryReadKwp2181();
         if (retryKwp) return retryKwp;
+        const retryUds = await tryRead22F190();
+        if (retryUds) return retryUds;
+        if (options?.tryObd2Mode09) {
+          const retryObd = await tryReadObd20902();
+          if (retryObd) return retryObd;
+        }
       } catch {
         // Session not supported; try next
       }
@@ -637,14 +892,67 @@ export class UdsEngine {
     return null;
   }
 
+  private parseRenault24ByteIdent(
+    dataHex: string,
+    protocolHint: 'KWP2000_CAN'
+  ): EcuIdentificationResult | null {
+    if (dataHex.length < 20) return null;
+    const partNumber = decodeRenaultField5Bytes(dataHex.slice(0, 10));
+    const supAt6 = hexToPrintableAscii(dataHex.slice(12, 18));
+    const supAt5 = hexToPrintableAscii(dataHex.slice(10, 16));
+    const hasVdiagByte = /^[0-9A-Z]{3}$/.test(supAt6) && !/^[0-9A-Z]{3}$/.test(supAt5);
+
+    const diagVersion = hasVdiagByte
+      ? parseInt(dataHex.slice(10, 12), 16).toString(10)
+      : undefined;
+    const rawSupplier = hasVdiagByte ? supAt6 : supAt5;
+    const supplierCode = /^[0-9A-Z]{2,3}$/.test(rawSupplier) ? rawSupplier : '';
+    const hwStart = hasVdiagByte ? 18 : 16;
+    const swStart = hwStart + 10;
+
+    const hardwareNumber =
+      dataHex.length >= hwStart + 10
+        ? decodeRenaultField5Bytes(dataHex.slice(hwStart, hwStart + 10))
+        : undefined;
+    const softCode = dataHex.length >= swStart + 4 ? dataHex.slice(swStart, swStart + 4) : undefined;
+    const versionCode =
+      dataHex.length >= swStart + 8 ? dataHex.slice(swStart + 4, swStart + 8) : undefined;
+    const softwareVersion =
+      softCode && versionCode ? `${softCode}_${versionCode}` : softCode;
+
+    const supplierMapped = RENAULT_SUPPLIER_CODES[supplierCode]
+      ? `${RENAULT_SUPPLIER_CODES[supplierCode]} (${supplierCode})`
+      : supplierCode || undefined;
+
+    if (!partNumber && !hardwareNumber && !supplierCode) return null;
+
+    return {
+      partNumber: partNumber || undefined,
+      hardwareNumber,
+      softwareVersion,
+      supplier: supplierMapped,
+      diagVersion,
+      supplierCode: supplierCode || undefined,
+      softCode,
+      versionCode,
+      protocolHint,
+    };
+  }
+
   /**
-   * Reads ECU Part Number, Hardware, Software & Supplier via UDS (F187/F191/F195/F18A)
-   * with automatic fallback to Renault KWP2000-over-CAN 21 80 (ReadECUIdentification).
+   * Reads ECU Part Number, Hardware, Software & Supplier via:
+   * 1. UDS (F187/F191/F195/F188/F194/F18A)
+   * 2. Renault KWP2000-over-CAN 21 80 (ReadECUIdentification)
+   * 3. Nissan/Renault Alliance 21 83 (NissanIdentification — used by all Renault Alaskan H60A/D23 ECUs)
+   * 4. Retries 21 83 / 21 80 in session 10 C0 if blocked in default session
    */
   async readEcuIdentification(): Promise<EcuIdentificationResult> {
     const partRes = await this.readDataByIdentifier('F187').catch(() => null);
     const hwRes = await this.readDataByIdentifier('F191').catch(() => null);
-    const swRes = await this.readDataByIdentifier('F195').catch(() => null);
+    const swRes =
+      (await this.readDataByIdentifier('F195').catch(() => null)) ??
+      (await this.readDataByIdentifier('F188').catch(() => null)) ??
+      (await this.readDataByIdentifier('F194').catch(() => null));
     const supRes = await this.readDataByIdentifier('F18A').catch(() => null);
 
     if (partRes?.ascii || hwRes?.ascii || swRes?.ascii || supRes?.ascii) {
@@ -657,55 +965,39 @@ export class UdsEngine {
       };
     }
 
-    // Fallback: Renault KWP2000-over-CAN 21 80 (ReadECUIdentification)
-    // Observed Master III EDC17C42 layout (24B after 61 80):
-    // [0..4] Part Number (5B ASCII "6052R" or 5B BCD), [5] Vdiag (1B), [6..8] Supplier (3B ASCII "037"),
-    // [9..13] HW Number (5B ASCII "2265R" or BCD), [14..15] SW (2B), [16..17] Calibration/Edition (2B)
-    // Legacy layout (without Vdiag byte): [5..7] Supplier (3B ASCII), [8..12] HW (5B), [13..16] SW/Ed
+    // Fallback 1: Renault KWP2000-over-CAN 21 80 (ReadECUIdentification)
     try {
       const resp = await this.sendService('2180', 3500);
-      const dataHex = resp.slice(4);
-      if (dataHex.length >= 20) {
-        const partNumber = decodeRenaultField5Bytes(dataHex.slice(0, 10));
-        const supAt6 = hexToPrintableAscii(dataHex.slice(12, 18));
-        const supAt5 = hexToPrintableAscii(dataHex.slice(10, 16));
-        const hasVdiagByte = /^[0-9A-Z]{3}$/.test(supAt6) && !/^[0-9A-Z]{3}$/.test(supAt5);
-
-        const diagVersion = hasVdiagByte
-          ? parseInt(dataHex.slice(10, 12), 16).toString(10)
-          : undefined;
-        const supplierCode = hasVdiagByte ? supAt6 : supAt5;
-        const hwStart = hasVdiagByte ? 18 : 16;
-        const swStart = hwStart + 10;
-
-        const hardwareNumber =
-          dataHex.length >= hwStart + 10
-            ? decodeRenaultField5Bytes(dataHex.slice(hwStart, hwStart + 10))
-            : undefined;
-        const softCode = dataHex.length >= swStart + 4 ? dataHex.slice(swStart, swStart + 4) : undefined;
-        const versionCode =
-          dataHex.length >= swStart + 8 ? dataHex.slice(swStart + 4, swStart + 8) : undefined;
-        const softwareVersion =
-          softCode && versionCode ? `${softCode}_${versionCode}` : softCode;
-
-        const supplierMapped = RENAULT_SUPPLIER_CODES[supplierCode]
-          ? `${RENAULT_SUPPLIER_CODES[supplierCode]} (${supplierCode})`
-          : supplierCode || undefined;
-
-        return {
-          partNumber: partNumber || undefined,
-          hardwareNumber,
-          softwareVersion,
-          supplier: supplierMapped,
-          diagVersion,
-          supplierCode: supplierCode || undefined,
-          softCode,
-          versionCode,
-          protocolHint: 'KWP2000_CAN',
-        };
-      }
+      const parsed = this.parseRenault24ByteIdent(resp.slice(4), 'KWP2000_CAN');
+      if (parsed) return parsed;
     } catch {
       // KWP 21 80 not supported
+    }
+
+    // Fallback 2: Nissan / Renault Alliance 21 83 (NissanIdentification — Alaskan H60A/D23)
+    const tryRead2183 = async (): Promise<EcuIdentificationResult | null> => {
+      try {
+        const resp = await this.sendService('2183', 3500);
+        // Layout matches N_H60A_ECM_COMM: 61 83 + [5B Part][1B DiagId][3B Supplier][5B HW][2B SW][2B Ed]
+        return this.parseRenault24ByteIdent(resp.slice(4), 'KWP2000_CAN');
+      } catch {
+        return null;
+      }
+    };
+
+    const nissanId = await tryRead2183();
+    if (nissanId) return nissanId;
+
+    // Fallback 3: Retry 21 83 and 21 80 after opening Renault/Nissan extended session (10 C0)
+    try {
+      await this.diagnosticSessionControl(UdsSession.RenaultSupplier);
+      const nissanRetry = await tryRead2183();
+      if (nissanRetry) return nissanRetry;
+      const resp80 = await this.sendService('2180', 3000);
+      const parsed80 = this.parseRenault24ByteIdent(resp80.slice(4), 'KWP2000_CAN');
+      if (parsed80) return parsed80;
+    } catch {
+      // Ignore session / ident errors
     }
 
     return {};
@@ -767,13 +1059,35 @@ export class UdsEngine {
     };
   }
 
-  /** Service 0x3E - TesterPresent */
+  /** Service 0x3E - TesterPresent (with automatic KWP2000 3E 01 fallback for Nissan/JATCO TCMs) */
   async testerPresent(suppressPositiveResponse = false): Promise<string | null> {
     if (suppressPositiveResponse) {
-      await this.driver.sendCanPayload('3E80', 1000).catch(() => null);
+      const cmd = this.useKwpTesterPresent01 ? '3E01' : '3E80';
+      const frame = await this.driver.sendCanPayload(cmd, 1000).catch(() => null);
+      if (
+        !this.useKwpTesterPresent01 &&
+        frame?.payloadHex &&
+        /^7F3E12/i.test(frame.payloadHex) &&
+        (this.activeSession === UdsSession.RenaultSupplier ||
+          this.activeSession === UdsSession.KwpDefault)
+      ) {
+        this.useKwpTesterPresent01 = true;
+        await this.driver.sendCanPayload('3E01', 1000).catch(() => null);
+      }
       return null;
     }
-    return this.sendService('3E00', 2000);
+    if (this.useKwpTesterPresent01) {
+      return this.sendService('3E01', 2000);
+    }
+    try {
+      return await this.sendService('3E00', 2000);
+    } catch (err) {
+      if (err instanceof UdsNegativeResponseError && err.nrc === 0x12) {
+        this.useKwpTesterPresent01 = true;
+        return this.sendService('3E01', 2000);
+      }
+      throw err;
+    }
   }
 
   /** Starts periodic TesterPresent (3E 00) keep-alive so extended/supplier sessions don't time out */

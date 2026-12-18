@@ -20,7 +20,31 @@ export interface AdapterInfo {
   stcsegrEnabled: boolean;
   voltage: number | null;
   protocol: string;
+  /** Active UART baud rate on USB serial transports (e.g. 115200, 1000000) */
+  baudRate?: number;
+  /** True when StnDriver temporarily boosted UART speed via RAM-only STSBR */
+  baudAutoUpgraded?: boolean;
 }
+
+export interface StnInitializeOptions {
+  protocol?: string;
+  /**
+   * Enables temporary RAM-only STN high-speed UART mode (STSBR, never writes EEPROM/STWBR)
+   * on USB serial transports. Pass `true` to try 1000000 -> 500000 bps, or a specific baud number.
+   */
+  enableFastBaud?: number | boolean;
+  /** Custom baud probe order for USB auto-detection */
+  probeBaudRates?: number[];
+}
+
+export const DEFAULT_USB_BAUD_PROBE_ORDER = [
+  115200,
+  1000000,
+  125000,
+  38400,
+  500000,
+  2000000,
+] as const;
 
 export type BusProtocolMode = 'can500' | 'kwp2000_fast';
 
@@ -71,6 +95,9 @@ export class StnDriver {
   private protocolMode: BusProtocolMode = 'can500';
   private currentTxId: string | null = null;
   private currentRxId: string | null = null;
+  private originalBaudRate: number | null = null;
+  private currentBaudRate: number | null = null;
+  private baudAutoUpgraded = false;
   private trafficListeners = new Set<(event: RawFrameEvent) => void>();
   private unsubscribeTransport?: () => void;
 
@@ -118,30 +145,46 @@ export class StnDriver {
 
   /**
    * Initializes ELM327 / STN2120 / vLinker FS/FD adapter for Renault/Dacia CAN 500kbps UDS.
-   * Automatically falls back to 38400 bps if a USB serial adapter does not answer ATZ at 115200 bps.
+   *
+   * On USB serial transports:
+   * 1. Auto-detects adapter baud rate (115200 -> 1000000 Renolink -> 38400 -> 500000 -> 2000000)
+   * 2. Optionally negotiates a temporary RAM-only STN high-speed UART rate via STSBR (never STWBR)
+   *    with link verification and automatic fallback so EEPROM settings are never altered.
    */
-  async initialize(options?: { protocol?: string; enableFastBaud?: number }): Promise<AdapterInfo> {
+  async initialize(options?: StnInitializeOptions): Promise<AdapterInfo> {
     const protocol = options?.protocol ?? '6'; // ATSP6 = ISO 15765-4 CAN (11 bit ID, 500 kbaud)
+    const canSwitchBaud =
+      Boolean(this.transport.setBaudRate) && this.transport.kind !== 'android-bluetooth';
 
-    // Soft reset with automatic 38400 bps fallback for standard ELM327 USB adapters
-    try {
-      await this.sendCommand('ATZ', 3500);
-    } catch (firstErr) {
-      if (this.transport.setBaudRate) {
-        await this.transport.setBaudRate(38400);
+    this.originalBaudRate = null;
+    this.currentBaudRate = null;
+    this.baudAutoUpgraded = false;
+
+    if (canSwitchBaud) {
+      const initialBaud = this.transport.getBaudRate?.() ?? 115200;
+      const probeList = Array.from(
+        new Set([initialBaud, ...(options?.probeBaudRates ?? DEFAULT_USB_BAUD_PROBE_ORDER)])
+      );
+      const detectedBaud = await this.probeAdapterBaudRate(probeList, initialBaud);
+      this.originalBaudRate = detectedBaud;
+      this.currentBaudRate = detectedBaud;
+
+      try {
         await this.sendCommand('ATZ', 3500);
-      } else {
-        throw firstErr;
+      } catch {
+        // If the adapter was running at a temporary baud rate, ATZ resets it to its NVM default
+        const resyncList = Array.from(new Set([115200, 125000, 38400, 1000000, detectedBaud]));
+        const resyncedBaud = await this.probeAdapterBaudRate(resyncList, detectedBaud);
+        this.originalBaudRate = resyncedBaud;
+        this.currentBaudRate = resyncedBaud;
+        await this.sendCommand('ATZ', 3500);
       }
+    } else {
+      await this.sendCommand('ATZ', 3500);
     }
-    await this.sendCommand('ATE0'); // Echo OFF
-    await this.sendCommand('ATL0'); // Linefeeds OFF
-    await this.sendCommand('ATS0'); // Spaces OFF (higher throughput)
-    await this.sendCommand('ATH1'); // CAN Headers ON (essential to verify ECU Rx ID)
-    await this.sendCommand('ATAL'); // Allow long (>7 byte) messages
-    await this.sendCommand('ATCAF1'); // CAN Automatic Formatting ON
-    await this.sendCommand('ATST64'); // Response timeout = 0x64 * 4ms = 400ms
-    await this.sendCommand(`ATSP${protocol}`); // CAN 11-bit 500kbps
+
+    // Disable echo first so ATI / STI / STSBR parsing is always clean
+    await this.sendCommand('ATE0');
 
     const atiResponse = await this.sendCommand('ATI');
     let stiResponse: string | null = null;
@@ -158,20 +201,36 @@ export class StnDriver {
       stiResponse = null;
     }
 
+    // Negotiate temporary RAM-only fast UART baud rate BEFORE applying CAN/UDS settings
+    // so that any fallback/ATZ can NEVER wipe out ATE0, ATH1, ATS0, ATSP6 or STCSEGR 1.
+    // Note: STSBR prints "OK\r" at the old baud rate and only sends ">" AFTER switching,
+    // so we only run it when the transport supports token-based reading (sendRawWaitForToken).
+    if (
+      isStnChipset &&
+      options?.enableFastBaud &&
+      canSwitchBaud &&
+      this.transport.sendRawWaitForToken
+    ) {
+      const targets =
+        options.enableFastBaud === true ? [1000000, 500000] : [options.enableFastBaud];
+      await this.tryTemporaryStnFastBaud(targets);
+    }
+
+    // Now lock in all ELM327 / STN / CAN 500kbps parameters at the final verified baud rate
+    await this.sendCommand('ATE0'); // Echo OFF
+    await this.sendCommand('ATL0'); // Linefeeds OFF
+    await this.sendCommand('ATS0'); // Spaces OFF (higher throughput)
+    await this.sendCommand('ATH1'); // CAN Headers ON (essential to verify ECU Rx ID)
+    await this.sendCommand('ATAL'); // Allow long (>7 byte) messages
+    await this.sendCommand('ATCAF1'); // CAN Automatic Formatting ON
+    await this.sendCommand('ATST64'); // Response timeout = 0x64 * 4ms = 400ms
+    await this.sendCommand(`ATSP${protocol}`); // CAN 11-bit 500kbps
+
     // STN2120 / vLinker FS/FD native ISO-TP segmentation support
     if (isStnChipset) {
       const segR = await this.sendCommand('STCSEGR 1');
       const segT = await this.sendCommand('STCSEGT 1');
       stcsegrEnabled = /OK/i.test(segR) && /OK/i.test(segT);
-
-      // Optional fast UART baudrate switch on USB STN2120 (e.g. 500000 or 2000000 bps)
-      if (options?.enableFastBaud && this.transport.setBaudRate) {
-        const stbr = await this.sendCommand(`STBR ${options.enableFastBaud}`, 2000);
-        if (/OK/i.test(stbr)) {
-          await this.transport.setBaudRate(options.enableFastBaud);
-          await this.sendCommand('ATI', 1500);
-        }
-      }
     }
 
     const voltage = await this.readBatteryVoltage().catch(() => null);
@@ -184,12 +243,145 @@ export class StnDriver {
       stcsegrEnabled,
       voltage,
       protocol: `ATSP${protocol} (ISO 15765-4 CAN 11-bit 500kbps)`,
+      baudRate: this.currentBaudRate ?? undefined,
+      baudAutoUpgraded: this.baudAutoUpgraded,
     };
 
     this.currentTxId = null;
     this.currentRxId = null;
 
     return this.adapterInfo;
+  }
+
+  /**
+   * Restores temporary RAM-only STN baud boost back to the adapter's NVM default via ATZ
+   * before closing the USB port, leaving the cable untouched for other apps.
+   */
+  async restoreDefaultBaudBeforeDisconnect(): Promise<void> {
+    if (!this.baudAutoUpgraded || !this.transport.isConnected()) {
+      return;
+    }
+    try {
+      await this.sendCommand('ATZ', 500);
+    } catch {
+      // Ignore if cable was already unplugged or reset immediately changed UART baud
+    } finally {
+      this.baudAutoUpgraded = false;
+      this.currentBaudRate = this.originalBaudRate;
+    }
+  }
+
+  private isValidAdapterIdentifyResponse(resp: string): boolean {
+    return /ELM327|ELM|STN|VLINKER|OBDLINK/i.test(resp);
+  }
+
+  private async probeAdapterBaudRate(candidates: number[], currentOpenBaud: number): Promise<number> {
+    let activeBaud = currentOpenBaud;
+    for (const candidate of candidates) {
+      if (candidate !== activeBaud && this.transport.setBaudRate) {
+        try {
+          await this.transport.setBaudRate(candidate);
+          activeBaud = candidate;
+        } catch {
+          // USB driver rejected this baud rate (e.g. 2 Mbps on CH340) -> skip candidate
+          continue;
+        }
+      }
+      try {
+        const resp = await this.sendCommand('ATI', 1200);
+        if (this.isValidAdapterIdentifyResponse(resp)) {
+          return candidate;
+        }
+      } catch {
+        // Timeout or framing error on mismatched baud rate -> try next candidate
+      }
+    }
+    throw new StnDriverError(
+      `No se detectó respuesta del adaptador OBD2 en ninguna velocidad probada (${candidates.join(', ')} bps). Verifique que el cable esté conectado al vehículo o alimentado.`
+    );
+  }
+
+  private async tryTemporaryStnFastBaud(targetBaudRates: number[]): Promise<void> {
+    if (!this.transport.setBaudRate || !this.transport.sendRawWaitForToken) return;
+    const baseBaud = this.currentBaudRate ?? this.transport.getBaudRate?.() ?? 115200;
+
+    for (const target of targetBaudRates) {
+      if (target <= baseBaud) {
+        // Adapter is already running at or above the desired target speed (e.g. Renolink 1 Mbps)
+        return;
+      }
+
+      // Pre-check that the host OS/USB driver supports `target` BEFORE sending STSBR
+      // so we never leave the STN chip stranded at a baud rate the host cannot open.
+      try {
+        await this.transport.setBaudRate(target);
+        await this.transport.setBaudRate(baseBaud);
+        if (this.transport.kind !== 'simulator') {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      } catch {
+        // Host driver rejected `target` — adapter was untouched at `baseBaud`; try next target
+        await this.transport.setBaudRate(baseBaud).catch(() => undefined);
+        continue;
+      }
+
+      try {
+        // Set STN baud switch pause to 150ms so OK arrives cleanly before UART switches
+        await this.sendCommand('STBRT 150', 1000).catch(() => undefined);
+
+        // STSBR outputs "OK\r" at baseBaud, pauses STBRT ms, switches to target, then sends ">" at target
+        const stsbr = await this.transport.sendRawWaitForToken(
+          `STSBR ${target}`,
+          ['OK', '?', 'ERROR'],
+          1500
+        );
+        if (!/OK/i.test(stsbr)) {
+          continue;
+        }
+
+        await this.transport.setBaudRate(target);
+        if (this.transport.kind !== 'simulator') {
+          // Wait past STBRT (150ms) so STN hardware has finished switching to `target`
+          await new Promise((r) => setTimeout(r, 200));
+        }
+
+        let verify = await this.sendCommand('ATI', 1200).catch(() => '');
+        if (!this.isValidAdapterIdentifyResponse(verify)) {
+          // Retry once in case a trailing prompt from the baud switch was just flushed
+          verify = await this.sendCommand('ATI', 1200).catch(() => '');
+        }
+        if (this.isValidAdapterIdentifyResponse(verify)) {
+          this.currentBaudRate = target;
+          this.baudAutoUpgraded = true;
+          return;
+        }
+
+        // Verification failed -> revert safely back to baseBaud
+        await this.revertFromFailedFastBaud(baseBaud, target);
+      } catch {
+        // Failed to verify at target baud -> revert host & adapter back to baseBaud
+        await this.revertFromFailedFastBaud(baseBaud, target);
+      }
+    }
+  }
+
+  private async revertFromFailedFastBaud(baseBaud: number, attemptedTarget: number): Promise<void> {
+    if (!this.transport.setBaudRate) return;
+    try {
+      await this.transport.setBaudRate(baseBaud);
+      const check = await this.sendCommand('ATI', 1000).catch(() => '');
+      if (this.isValidAdapterIdentifyResponse(check)) {
+        this.currentBaudRate = baseBaud;
+        return;
+      }
+      // Adapter may still be listening at attemptedTarget; send ATZ there to revert to NVM default
+      await this.transport.setBaudRate(attemptedTarget).catch(() => undefined);
+      await this.sendCommand('ATZ', 1000).catch(() => undefined);
+      await this.transport.setBaudRate(baseBaud).catch(() => undefined);
+      this.currentBaudRate = baseBaud;
+    } catch {
+      this.currentBaudRate = baseBaud;
+    }
   }
 
   /**

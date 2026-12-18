@@ -70,12 +70,17 @@ export class WindowsWebSerialTransport implements IOBDTransport {
   private rxBuffer = '';
   private pendingResolve: ((resp: string) => void) | null = null;
   private pendingReject: ((err: Error) => void) | null = null;
+  private pendingStopTokens: string[] | null = null;
   private commandQueue: Promise<unknown> = Promise.resolve();
   private listeners = new Set<TransportEventListener>();
   private readLoopActive = false;
 
   isConnected(): boolean {
     return this.connected;
+  }
+
+  getBaudRate(): number {
+    return this.currentBaudRate;
   }
 
   onRawTraffic(listener: TransportEventListener): () => void {
@@ -181,16 +186,39 @@ export class WindowsWebSerialTransport implements IOBDTransport {
       throw new Error('No hay puerto Web Serial abierto para cambiar baudrate.');
     }
     const targetPort = this.port;
+    const previousBaud = this.currentBaudRate;
     await this.stopStreams();
+    this.rxBuffer = '';
     await targetPort.close();
-    await targetPort.open({
-      baudRate,
-      dataBits: 8,
-      stopBits: 1,
-      parity: 'none',
-      bufferSize: 8192,
-    });
-    this.currentBaudRate = baudRate;
+    try {
+      await targetPort.open({
+        baudRate,
+        dataBits: 8,
+        stopBits: 1,
+        parity: 'none',
+        bufferSize: 8192,
+        flowControl: 'none',
+      });
+      this.currentBaudRate = baudRate;
+    } catch (openErr) {
+      // Never leave the COM port closed if the OS/driver rejects an unsupported baud rate
+      await targetPort
+        .open({
+          baudRate: previousBaud,
+          dataBits: 8,
+          stopBits: 1,
+          parity: 'none',
+          bufferSize: 8192,
+          flowControl: 'none',
+        })
+        .catch(() => undefined);
+      this.currentBaudRate = previousBaud;
+      if (targetPort.writable) {
+        this.writer = targetPort.writable.getWriter();
+      }
+      this.startReadLoop();
+      throw openErr;
+    }
     if (targetPort.writable) {
       this.writer = targetPort.writable.getWriter();
     }
@@ -209,15 +237,42 @@ export class WindowsWebSerialTransport implements IOBDTransport {
           if (done) break;
           if (value) {
             this.rxBuffer += this.decoder.decode(value, { stream: true });
-            const promptIdx = this.rxBuffer.indexOf('>');
-            if (promptIdx !== -1 && this.pendingResolve) {
-              const completeResponse = this.rxBuffer.slice(0, promptIdx).trim();
-              this.rxBuffer = this.rxBuffer.slice(promptIdx + 1);
-              const resolve = this.pendingResolve;
-              this.pendingResolve = null;
-              this.pendingReject = null;
-              this.emitRaw('RX', completeResponse);
-              resolve(completeResponse);
+            if (this.pendingResolve) {
+              if (this.pendingStopTokens && this.pendingStopTokens.length > 0) {
+                const lines = this.rxBuffer
+                  .split(/[\r\n>]+/)
+                  .map((l) => l.trim().toUpperCase())
+                  .filter(Boolean);
+                const hasLineTerminator = /[\r\n>]/.test(this.rxBuffer);
+                const matched = hasLineTerminator
+                  ? lines.find((line) =>
+                      this.pendingStopTokens!.some((tok) => line === tok || line.includes(tok))
+                    )
+                  : undefined;
+                if (matched) {
+                  const completeResponse = this.rxBuffer.replace(/>/g, '').trim();
+                  this.rxBuffer = '';
+                  const resolve = this.pendingResolve;
+                  this.pendingResolve = null;
+                  this.pendingReject = null;
+                  this.pendingStopTokens = null;
+                  this.emitRaw('RX', completeResponse);
+                  resolve(completeResponse);
+                  continue;
+                }
+              }
+
+              const promptIdx = this.rxBuffer.indexOf('>');
+              if (promptIdx !== -1) {
+                const completeResponse = this.rxBuffer.slice(0, promptIdx).trim();
+                this.rxBuffer = this.rxBuffer.slice(promptIdx + 1);
+                const resolve = this.pendingResolve;
+                this.pendingResolve = null;
+                this.pendingReject = null;
+                this.pendingStopTokens = null;
+                this.emitRaw('RX', completeResponse);
+                resolve(completeResponse);
+              }
             }
           }
         }
@@ -254,12 +309,31 @@ export class WindowsWebSerialTransport implements IOBDTransport {
   }
 
   async sendRaw(command: string, timeoutMs = 3500): Promise<string> {
-    const task = this.commandQueue.then(() => this.executeSerializedCommand(command, timeoutMs));
+    const task = this.commandQueue.then(() =>
+      this.executeSerializedCommand(command, timeoutMs, null)
+    );
     this.commandQueue = task.catch(() => undefined);
     return task;
   }
 
-  private async executeSerializedCommand(command: string, timeoutMs: number): Promise<string> {
+  async sendRawWaitForToken(
+    command: string,
+    stopTokens: string[],
+    timeoutMs = 1500
+  ): Promise<string> {
+    const normalized = stopTokens.map((t) => t.trim().toUpperCase()).filter(Boolean);
+    const task = this.commandQueue.then(() =>
+      this.executeSerializedCommand(command, timeoutMs, normalized)
+    );
+    this.commandQueue = task.catch(() => undefined);
+    return task;
+  }
+
+  private async executeSerializedCommand(
+    command: string,
+    timeoutMs: number,
+    stopTokens: string[] | null
+  ): Promise<string> {
     if (!this.connected || !this.writer) {
       throw new Error('Puerto Web Serial no conectado.');
     }
@@ -273,14 +347,16 @@ export class WindowsWebSerialTransport implements IOBDTransport {
         if (this.pendingReject) {
           this.pendingResolve = null;
           this.pendingReject = null;
+          this.pendingStopTokens = null;
           reject(
             new Error(
-              `Timeout (${timeoutMs} ms) esperando prompt '>' del adaptador para comando "${clean}" (${this.currentBaudRate} bps).`
+              `Timeout (${timeoutMs} ms) esperando respuesta del adaptador para comando "${clean}" (${this.currentBaudRate} bps).`
             )
           );
         }
       }, timeoutMs);
 
+      this.pendingStopTokens = stopTokens;
       this.pendingResolve = (val) => {
         clearTimeout(timer);
         resolve(val);

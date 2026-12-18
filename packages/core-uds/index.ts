@@ -12,6 +12,9 @@ export * from './backup_manager';
 export * from './network_scanner';
 export * from './live_data';
 export * from './ddt2000_parser';
+export * from './dtc_translator';
+export * from './dtc_catalog';
+export * from './actuators';
 
 // Renault / Dacia Brand Package
 export * from './brands/renault_dacia/security_access';

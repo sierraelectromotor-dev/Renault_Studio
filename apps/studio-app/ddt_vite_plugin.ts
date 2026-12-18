@@ -16,6 +16,7 @@ import {
   type DdtEcuDatabase,
   type DdtIndexEntry,
 } from '../../packages/core-uds/ddt2000_parser';
+import { translateDtcDescriptionToEnglish } from '../../packages/core-uds/dtc_translator';
 
 function resolveEcusDirectory(): string | null {
   const candidates = [
@@ -53,6 +54,7 @@ export function ddt2000LocalPlugin(): Plugin {
   let cachedDir: string | null | undefined;
   let cachedIndex: DdtIndexEntry[] | null = null;
   const parsedCache = new Map<string, DdtEcuDatabase>();
+  const dtcLookupCache = new Map<string, string>();
 
   const ensureIndex = (): { dir: string | null; entries: DdtIndexEntry[] } => {
     if (cachedDir === undefined) {
@@ -141,8 +143,9 @@ export function ddt2000LocalPlugin(): Plugin {
                 version: url.searchParams.get('version') ?? undefined,
                 diagVersion: url.searchParams.get('diagVersion') ?? undefined,
                 project: url.searchParams.get('project') ?? undefined,
+                partNumber: url.searchParams.get('partNumber') ?? undefined,
               },
-              25
+              80
             );
             res.end(JSON.stringify({ available: true, totalEcus: entries.length, matches }));
             return;
@@ -177,6 +180,116 @@ export function ddt2000LocalPlugin(): Plugin {
             }
 
             res.end(JSON.stringify(parsed));
+            return;
+          }
+
+          if (url.pathname === '/lookup-dtcs') {
+            const { dir, entries } = ensureIndex();
+            const codesParam = url.searchParams.get('codes') ?? '';
+            const txId = url.searchParams.get('txId')?.trim().toUpperCase() || undefined;
+            const project = url.searchParams.get('project')?.trim().toUpperCase() || undefined;
+            const requested = Array.from(
+              new Set(
+                codesParam
+                  .split(',')
+                  .map((c) => c.trim().toUpperCase())
+                  .filter((c) => /^[PCBU][0-9A-F]{4}$|^[0-9A-F]{4}$/.test(c))
+              )
+            );
+
+            const descriptions: Record<string, string> = {};
+            if (!dir || requested.length === 0) {
+              res.end(JSON.stringify({ descriptions }));
+              return;
+            }
+
+            const missing: string[] = [];
+            for (const code of requested) {
+              const cacheKey = `${txId ?? 'ANY'}:${project ?? 'ANY'}:${code}`;
+              const cached = dtcLookupCache.get(cacheKey);
+              if (cached) {
+                descriptions[code] = cached;
+              } else {
+                missing.push(code);
+              }
+            }
+
+            if (missing.length > 0) {
+              // Rank candidate XMLs: first by (txId + project), then same txId
+              const ranked = matchDdtIndexEntries(entries, { txId, project }, 18);
+              const fallbackRanked =
+                txId && ranked.length < 10 ? matchDdtIndexEntries(entries, { txId }, 18) : [];
+              const seenFiles = new Set<string>();
+              const orderedFiles: string[] = [];
+              for (const c of [...ranked, ...fallbackRanked]) {
+                if (!seenFiles.has(c.entry.fileName)) {
+                  seenFiles.add(c.entry.fileName);
+                  orderedFiles.push(c.entry.fileName);
+                }
+              }
+
+              // Pre-convert requested ISO codes (e.g. P2002) to numeric 16-bit Value attribute for ultra-fast scan
+              const codeToVal = new Map<string, string>();
+              const prefixBits: Record<string, number> = { P: 0, C: 1, B: 2, U: 3 };
+              for (const code of missing) {
+                if (code.length === 5 && prefixBits[code[0]] !== undefined) {
+                  const hi = (prefixBits[code[0]] << 6) | parseInt(code.slice(1, 3), 16);
+                  const lo = parseInt(code.slice(3, 5), 16);
+                  codeToVal.set(code, String((hi << 8) | lo));
+                } else if (code.length === 4) {
+                  codeToVal.set(code, String(parseInt(code, 16)));
+                }
+              }
+
+              const remaining = new Set(missing);
+              for (const fileName of orderedFiles) {
+                if (remaining.size === 0) break;
+                try {
+                  const fullPath = path.join(dir, path.basename(fileName));
+                  const cachedDb = parsedCache.get(fileName);
+                  if (cachedDb) {
+                    for (const code of Array.from(remaining)) {
+                      const hit = cachedDb.dtcDevices[code];
+                      if (hit) {
+                        const clean = translateDtcDescriptionToEnglish(hit);
+                        descriptions[code] = clean;
+                        dtcLookupCache.set(`${txId ?? 'ANY'}:${project ?? 'ANY'}:${code}`, clean);
+                        remaining.delete(code);
+                      }
+                    }
+                    continue;
+                  }
+
+                  const raw = fs.readFileSync(fullPath, 'utf8');
+                  const dtcBlocks = raw.match(
+                    /<Data\s+Name="(?:DTCDeviceIdentifier|FirstDTC|DTCDeviceAndFailureTypeOBD)"[^>]*>[\s\S]*?<\/Data>/g
+                  );
+                  if (!dtcBlocks) continue;
+                  const joined = dtcBlocks.join('\n');
+                  for (const code of Array.from(remaining)) {
+                    const numVal = codeToVal.get(code);
+                    if (!numVal) continue;
+                    const re = new RegExp(`Value="${numVal}"[^>]*Text="([^"]+)"`, 'i');
+                    const m = joined.match(re);
+                    if (m && m[1]) {
+                      const clean = translateDtcDescriptionToEnglish(
+                        m[1]
+                          .replace(/&amp;/g, '&')
+                          .replace(/&quot;/g, '"')
+                          .replace(/&apos;/g, "'")
+                      );
+                      descriptions[code] = clean;
+                      dtcLookupCache.set(`${txId ?? 'ANY'}:${project ?? 'ANY'}:${code}`, clean);
+                      remaining.delete(code);
+                    }
+                  }
+                } catch {
+                  // Ignore unreadable file
+                }
+              }
+            }
+
+            res.end(JSON.stringify({ descriptions }));
             return;
           }
 
