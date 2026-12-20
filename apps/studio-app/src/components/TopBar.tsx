@@ -207,6 +207,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               onChange={(e) => onSimProfileChange(e.target.value as BenchVehicleProfile)}
               className="rounded-lg border border-amber-500/40 bg-renault-card px-2.5 py-1.5 text-xs text-amber-200 focus:border-renault-gold focus:outline-none disabled:opacity-50"
             >
+              <option value="alaskan_d23">Alaskan D23 (JR710E 7AT)</option>
               <option value="master3_m9t">Master III X62 (2.3 dCi)</option>
               <option value="master2_edc16">Master II X70 (EDC16)</option>
               <option value="duster2_sid310">Duster II (SID310)</option>

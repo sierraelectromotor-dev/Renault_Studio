@@ -18,8 +18,13 @@ import type {
   TransportConnectOptions,
   TransportEventListener,
 } from './transport.interface';
+import { buildSyntheticJr710eFrame2101, type Jr710eRangeId } from './jr710e_road_test';
 
-export type BenchVehicleProfile = 'duster2_sid310' | 'master3_m9t' | 'master2_edc16';
+export type BenchVehicleProfile =
+  | 'duster2_sid310'
+  | 'master3_m9t'
+  | 'master2_edc16'
+  | 'alaskan_d23';
 
 export interface BenchSimulatorOptions {
   /** Simulated vehicle profile (default: duster2_sid310; or master2_edc16 for Master II X70 ECM testing) */
@@ -86,7 +91,9 @@ export class BenchSimulatorTransport implements IOBDTransport {
   constructor(options?: BenchSimulatorOptions) {
     this.profile = options?.profile ?? 'duster2_sid310';
     const defaultVin =
-      this.profile === 'master3_m9t'
+      this.profile === 'alaskan_d23'
+        ? '8AND23000K1234567'
+        : this.profile === 'master3_m9t'
         ? '93YMAF4XEJJ123456'
         : this.profile === 'master2_edc16'
         ? 'VF1FDC1H638904321'
@@ -104,7 +111,9 @@ export class BenchSimulatorTransport implements IOBDTransport {
   setProfile(profile: BenchVehicleProfile): void {
     this.profile = profile;
     this.vin =
-      profile === 'master3_m9t'
+      profile === 'alaskan_d23'
+        ? '8AND23000K1234567'
+        : profile === 'master3_m9t'
         ? '93YMAF4XEJJ123456'
         : profile === 'master2_edc16'
         ? 'VF1FDC1H638904321'
@@ -395,6 +404,27 @@ export class BenchSimulatorTransport implements IOBDTransport {
           F18A: asciiToHex('GKN_4WD'),
         },
         dtcs: [],
+        dpfRegenActive: false,
+        dpfRegenProgress: 0,
+      });
+    }
+
+    // 8. Automatic Transmission TCM (JATCO JR710E / RE7R01A) for Renault Alaskan D23
+    if (this.profile === 'alaskan_d23') {
+      this.ecus.set('7E1', {
+        name: 'TCM_JR710E_Alaskan',
+        txId: '7E1',
+        rxId: '7E9',
+        session: 0x01,
+        unlockedLevel: 0,
+        lastSeedHex: null,
+        dids: {
+          F190: vinHex,
+          F187: asciiToHex('X681C'),
+          F195: asciiToHex('N_H60B_TCM_JR710E'),
+          F18A: asciiToHex('JATCO / HITACHI'),
+        },
+        dtcs: ['0720000B'], // P0720 Output Speed Sensor Circuit (matching real Alaskan workshop case)
         dpfRegenActive: false,
         dpfRegenProgress: 0,
       });
@@ -731,11 +761,43 @@ export class BenchSimulatorTransport implements IOBDTransport {
       case '21': {
         // Renault KWP2000-over-CAN ReadDataByLocalIdentifier
         const lid = req.slice(2, 4);
+        if (ecu.txId === '7E1' && lid === '01') {
+          // JATCO JR710E TCM requires session 10 C0 (returns NRC 0x7F in default session)
+          if (ecu.session === 0x01) {
+            return '7F217F';
+          }
+          // Simulate a smooth road-test sequence cycling Park -> D-1st..D-7th every ~3.5 seconds
+          const stages: Array<{ rangeId: Jr710eRangeId; kmh: number; rpm: number; brake?: boolean }> = [
+            { rangeId: 'Park', kmh: 0, rpm: 760, brake: true },
+            { rangeId: 'D-1st', kmh: 12, rpm: 1450 },
+            { rangeId: 'D-2nd', kmh: 28, rpm: 1720 },
+            { rangeId: 'D-3rd', kmh: 46, rpm: 1850 },
+            { rangeId: 'D-4th', kmh: 64, rpm: 1920 },
+            { rangeId: 'D-5th', kmh: 82, rpm: 1980 },
+            { rangeId: 'D-6th', kmh: 98, rpm: 1950 },
+            { rangeId: 'D-7th', kmh: 112, rpm: 1890 },
+          ];
+          const idx = Math.floor(Date.now() / 3500) % stages.length;
+          const st = stages[idx];
+          return buildSyntheticJr710eFrame2101({
+            rangeId: st.rangeId,
+            vehicleSpeedMtrKmh: st.kmh,
+            vehicleSpeedAtKmh: st.kmh,
+            engineRpm: st.rpm,
+            atfTemp1C: 63,
+            atfTemp2C: 65,
+            batteryVolt: 14.1,
+            brakePressed: st.brake,
+          });
+        }
         if (lid === '81' && ecu.dids['F190']) {
           // 61 81 <17B VIN> <2B CRC>
           return `6181${ecu.dids['F190']}A5C3`;
         }
         if (lid === '80') {
+          if (ecu.txId === '7E1') {
+            return `6180${asciiToHex('X681C')}${asciiToHex('427')}000000000000000000`;
+          }
           // 61 80 <5B part> <3B supplier "001"=Bosch> <5B HW> <2B SW> <2B Ed>
           return `61802371048210${asciiToHex('001')}028101849710375214`;
         }

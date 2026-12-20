@@ -12,7 +12,7 @@
 
 import { UdsEngine, UdsNegativeResponseError, UdsSession } from './uds_engine';
 
-export type ActuatorProtocol = 'kwp_30' | 'uds_2f' | 'routine_31';
+export type ActuatorProtocol = 'kwp_30' | 'uds_2f' | 'routine_31' | 'kwp_3b';
 
 export type ActuatorCategory =
   | 'Inyectores'
@@ -94,6 +94,9 @@ export function decodeOutputControlStatus(
   statusByte: number | null,
   protocol: ActuatorProtocol
 ): { statusCode: ActuatorStatusCode; statusLabel: string } {
+  if (protocol === 'kwp_3b') {
+    return { statusCode: 'completed', statusLabel: 'Escritura / reinicio completado OK' };
+  }
   if (statusByte === null) {
     return { statusCode: 'unknown', statusLabel: 'Comando aceptado' };
   }
@@ -703,21 +706,60 @@ export const NISSAN_JR710E_TCM_ACTUATORS: ActuatorDefinition[] = [
     source: 'builtin',
   },
   {
-    id: 'tcm_jr710e_clear_routine',
-    name: 'Borrado de Memoria / Aprendizaje (CLEAR_Routine)',
+    id: 'tcm_jr710e_erase_learning',
+    name: 'Borrado de Valores Aprendidos (Erase Learning · $03)',
     description:
-      'Limpia los valores adaptativos/memoria de trabajo almacenados en el TCM (Work Support $00).',
+      'Reinicia los valores adaptativos de presión y llenado de embragues almacenados en el TCM (Nissan Work Support Routine $03).',
     category: 'Transmisión y Calibración',
     protocol: 'routine_31',
-    localIdHex: '00',
+    localIdHex: '03',
     controlMode: 'temporary',
-    startHex: '310000',
-    statusHex: '310001',
+    startHex: '310300',
+    statusHex: '310301',
     precondition: 'key_on_engine_off',
     conditionNote:
-      'Contacto ON, motor APAGADO (KOEO). Vehículo detenido (0 km/h), palanca en P, freno de mano puesto y batería > 12 V. Al finalizar, apaga el contacto 10 s y realiza un recorrido suave para reaprendizaje de embragues.',
+      'Contacto ON, motor APAGADO (KOEO). Vehículo detenido (0 km/h), palanca en P, freno de mano puesto, batería > 12 V y sin DTCs activos en TCM. Al finalizar, apaga el contacto 10 s y realiza recorrido suave en D (1ª–7ª).',
     cautionNote:
-      'Borra aprendizajes adaptativos del TCM. Ejecutar únicamente tras cambiar ATF, cuerpo de válvulas, TCM o realizar una reparación mayor.',
+      'Reinicia adaptaciones de cambio del TCM (no borra calibraciones de fábrica del cuerpo de válvulas). Recomendado tras cambio de ATF si había golpes o cambios bruscos.',
+    requiresConfirm: true,
+    models: ['D23'],
+    source: 'builtin',
+  },
+  {
+    id: 'tcm_jr710e_erase_memory',
+    name: 'Borrado de Memoria de Trabajo (Erase Memory · $04)',
+    description:
+      'Ejecuta la rutina Nissan/JATCO de borrado de memoria de trabajo del TCM (Routine $04).',
+    category: 'Transmisión y Calibración',
+    protocol: 'routine_31',
+    localIdHex: '04',
+    controlMode: 'temporary',
+    startHex: '310400',
+    statusHex: '310401',
+    precondition: 'key_on_engine_off',
+    conditionNote:
+      'Contacto ON, motor APAGADO (KOEO). Palanca en P, freno de mano puesto y batería > 12 V. Usa primero "Detectar Rutinas 0x31 / 0x3B" para confirmar qué LIDs soporta tu TCM.',
+    cautionNote:
+      'Borra memoria adaptativa del TCM. Después del reinicio, deja contacto OFF 10 s y realiza ciclo de reaprendizaje suave.',
+    requiresConfirm: true,
+    models: ['D23'],
+    source: 'builtin',
+  },
+  {
+    id: 'tcm_jr710e_atf_data_clear',
+    name: 'Reinicio Contador Degradación ATF (3B 02)',
+    description:
+      'Pone a cero el contador de degradación/deterioro del fluido (DataWrite.ATF_DATA_CLEAR · 3B 02 00 00 00 00) en TCMs Nissan que implementen este contador.',
+    category: 'Transmisión y Calibración',
+    protocol: 'kwp_3b',
+    localIdHex: '02',
+    controlMode: 'temporary',
+    startHex: '3B0200000000',
+    precondition: 'key_on_engine_off',
+    conditionNote:
+      'Contacto ON, motor APAGADO (KOEO), palanca en P y batería > 12 V. Nota: la JR710E 7AT (a diferencia de las CVT Nissan) en muchas calibraciones NO lleva contador de degradación ATF; si devuelve NRC 0x12/0x31 significa que este TCM no tiene contador ATF que reiniciar.',
+    cautionNote:
+      'Ejecutar únicamente tras sustituir el ATF (Nissan Matic S). Verifique primero con "Detectar Rutinas 0x31 / 0x3B" si el TCM soporta 21 03 / 3B 02.',
     requiresConfirm: true,
     models: ['D23'],
     source: 'builtin',
@@ -797,6 +839,10 @@ export function getActuatorsForEcu(
     if (!ddtActuators || ddtActuators.length === 0) return base;
     const seen = new Set(base.map((a) => `${a.protocol}:${a.localIdHex.toUpperCase()}`));
     for (const ddtAct of ddtActuators) {
+      // Skip invalid N_H60B_TCM XML template placeholder `310000` (LID 0x00 is the read-only supported-LID bitmask query `31 00`, not a clear routine)
+      if (ddtAct.protocol === 'routine_31' && ddtAct.localIdHex.toUpperCase() === '00') {
+        continue;
+      }
       const key = `${ddtAct.protocol}:${ddtAct.localIdHex.toUpperCase()}`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -1064,6 +1110,114 @@ export class ActuatorController {
           results.push({
             requestHex: r.req,
             rangeLabel: r.label,
+            supported: false,
+            rawHex: '',
+            supportedLids: [],
+            note: err instanceof Error ? err.message : 'Sin respuesta',
+          });
+        }
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Safe READ-ONLY Nissan/JATCO TCM Work Support discovery probe:
+   * - `31 00` / `31 E0`: KWP2000 bitmask of supported Routine LIDs (0x01–0x20, 0xE1–0xFF)
+   * - `3B 00`: KWP2000 bitmask of supported WriteDataByLocalIdentifier LIDs (e.g. 0x02 = ATF_DATA_CLEAR)
+   * - `21 03`: Reads ATF Deterioration / Damage counter if present on this TCM calibration
+   * Does NOT execute any routine or write any byte.
+   */
+  async probeSupportedKwpTcmWorkSupport(): Promise<Kwp30RangeProbeResult[]> {
+    await this.ensureActuatorSession();
+
+    const KNOWN_31_LABELS: Record<number, string> = {
+      0x01: '0x01 (G-Sensor Cal)',
+      0x02: '0x02 (Erase Cal Data)',
+      0x03: '0x03 (Erase Learning)',
+      0x04: '0x04 (Erase Memory)',
+      0x05: '0x05 (Clutch Point Learn)',
+      0x08: '0x08 (Oil Pump Bleed)',
+      0xfa: '0xFA (Erase All Mem)',
+      0xfb: '0xFB (C/D Operation)',
+    };
+    const KNOWN_3B_LABELS: Record<number, string> = {
+      0x01: '0x01 (AEB Level)',
+      0x02: '0x02 (ATF_DATA_CLEAR)',
+      0x03: '0x03 (ECO_RESET)',
+    };
+
+    const probes = [
+      { req: '3100', base: 0x00, kind: '31' as const, label: 'Rutinas 0x31 (0x01–0x20)' },
+      { req: '31E0', base: 0xe0, kind: '31' as const, label: 'Rutinas 0x31 (0xE1–0xFF)' },
+      { req: '3B00', base: 0x00, kind: '3B' as const, label: 'Escrituras 0x3B (0x01–0x20)' },
+      { req: '2103', base: 0x03, kind: 'atf' as const, label: 'Contador Degradación ATF (21 03)' },
+    ];
+
+    const results: Kwp30RangeProbeResult[] = [];
+    for (const p of probes) {
+      try {
+        const resp = await this.uds.sendService(p.req, 2000, 0);
+        if (p.kind === 'atf') {
+          const dataHex = resp.slice(4);
+          const countVal = dataHex.length >= 8 ? parseInt(dataHex.slice(0, 8), 16) : parseInt(dataHex || '0', 16);
+          results.push({
+            requestHex: p.req,
+            rangeLabel: p.label,
+            supported: true,
+            rawHex: resp,
+            supportedLids: ['0x03'],
+            note: `Contador ATF presente: ${Number.isFinite(countVal) ? countVal : dataHex} (raw ${resp})`,
+          });
+          continue;
+        }
+
+        const maskHex = resp.slice(4, 12);
+        const lids: string[] = [];
+        if (maskHex.length >= 8) {
+          const mask = parseInt(maskHex, 16) >>> 0;
+          const dict = p.kind === '31' ? KNOWN_31_LABELS : KNOWN_3B_LABELS;
+          for (let bit = 0; bit < 32; bit++) {
+            if ((mask & (1 << (31 - bit))) !== 0) {
+              const lid = p.base + bit + 1;
+              if (lid === 0x20 || lid === 0x40 || lid === 0x60 || lid === 0x80 || lid === 0x100) continue;
+              lids.push(dict[lid] ?? `0x${lid.toString(16).toUpperCase().padStart(2, '0')}`);
+            }
+          }
+        }
+        results.push({
+          requestHex: p.req,
+          rangeLabel: p.label,
+          supported: true,
+          rawHex: resp,
+          supportedLids: lids,
+          note: lids.length > 0 ? `Soportados: ${lids.join(', ')}` : `Respondido sin LIDs activos (${resp})`,
+        });
+      } catch (err) {
+        if (err instanceof UdsNegativeResponseError) {
+          const nrcHex = `0x${err.nrc.toString(16).toUpperCase().padStart(2, '0')}`;
+          const hint =
+            p.kind === 'atf' && (err.nrc === 0x12 || err.nrc === 0x31)
+              ? 'Este TCM JR710E NO tiene contador de degradación ATF (normal en 7AT vs CVT)'
+              : err.nrc === 0x11
+              ? 'Servicio no soportado por el TCM'
+              : err.nrc === 0x12
+              ? 'Subfunción / mapa de bits no soportado'
+              : err.nrc === 0x31
+              ? 'Fuera de rango (no existe en este TCM)'
+              : err.nrcDescription;
+          results.push({
+            requestHex: p.req,
+            rangeLabel: p.label,
+            supported: false,
+            rawHex: err.rawPayload,
+            supportedLids: [],
+            note: `NRC ${nrcHex}: ${hint}`,
+          });
+        } else {
+          results.push({
+            requestHex: p.req,
+            rangeLabel: p.label,
             supported: false,
             rawHex: '',
             supportedLids: [],

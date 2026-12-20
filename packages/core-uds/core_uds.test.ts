@@ -29,6 +29,11 @@ import {
   EDC17C42_WORKSHOP_ROUTINES,
   Edc17RoutinesWizard,
   computeRenaultVinCrc16,
+  buildSyntheticJr710eFrame2101,
+  decodeJr710eFrame2101,
+  evaluateJr710eTelemetry,
+  JR710E_SOLENOID_CHART,
+  JR710E_COMPONENT_CHART,
 } from './index';
 
 describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
@@ -1002,5 +1007,74 @@ describe('Renault Studio v1.0 - Core UDS & Wizards', () => {
     expect(vinRes.vin).toBe(newVin);
     expect(vinRes.crcHex).toBe(computeRenaultVinCrc16(newVin));
     expect((await m3Uds.readDataByIdentifier('F190')).ascii).toBe(newVin);
+  });
+
+  it('decodes JR710E 21 01 road-test frames, evaluates ATSG Pages 5-6 specs, detects P0720 & solenoid faults, and simulates Alaskan 7E1', async () => {
+    expect(JR710E_SOLENOID_CHART.length).toBeGreaterThanOrEqual(9);
+    expect(JR710E_COMPONENT_CHART.length).toBe(11);
+
+    // 1. Nominal D-3rd frame: all 9 solenoids should pass ATSG Page 6 specs
+    const d3Hex = buildSyntheticJr710eFrame2101({
+      rangeId: 'D-3rd',
+      vehicleSpeedMtrKmh: 48,
+      vehicleSpeedAtKmh: 48,
+      engineRpm: 1900,
+      atfTemp1C: 64,
+      atfTemp2C: 66,
+      batteryVolt: 14.1,
+    });
+    const d3 = decodeJr710eFrame2101(d3Hex)!;
+    expect(d3).not.toBeNull();
+    expect(d3.activeRangeId).toBe('D-3rd');
+    expect(d3.vehicleSpeedMtrKmh).toBe(48);
+    expect(d3.vehicleSpeedAtKmh).toBe(48);
+    expect(d3.atfTemp1C).toBe(64);
+    expect(d3.antiInterlockMonOn).toBe(true); // ON in D-1st..D-3rd
+
+    const d3Eval = evaluateJr710eTelemetry(d3, 'alaskan_d23');
+    expect(d3Eval.outOfSpecCount).toBe(0);
+    expect(d3Eval.ratioInSpec).toBe(true);
+    expect(d3Eval.alerts).toHaveLength(0);
+
+    // 2. Fault injection in D-1st: Low Brake Sol "E" drops to 0.00A + OSS P0720 speed drop (42 vs 0 km/h)
+    const faultHex = buildSyntheticJr710eFrame2101({
+      rangeId: 'D-1st',
+      vehicleSpeedMtrKmh: 42,
+      vehicleSpeedAtKmh: 0,
+      engineRpm: 2100,
+      solMonOverrides: { low_brake: 0.0 },
+      antiInterlockOverride: false,
+    });
+    const fault = decodeJr710eFrame2101(faultHex)!;
+    const faultEval = evaluateJr710eTelemetry(fault, 'alaskan_d23');
+    expect(faultEval.solenoids.low_brake.status).toBe('out_of_spec');
+    expect(faultEval.solenoids.anti_interlock.status).toBe('out_of_spec');
+    expect(faultEval.outOfSpecCount).toBe(2);
+    expect(faultEval.alerts.some((a) => a.id === 'oss_p0720')).toBe(true);
+
+    // 3. Alaskan D23 Park nuance: Anti-Interlock ON in Park is treated as modulating (not hard fail)
+    const parkHex = buildSyntheticJr710eFrame2101({
+      rangeId: 'Park',
+      vehicleSpeedMtrKmh: 0,
+      engineRpm: 750,
+      antiInterlockOverride: true,
+    });
+    const parkEval = evaluateJr710eTelemetry(decodeJr710eFrame2101(parkHex)!);
+    expect(parkEval.solenoids.anti_interlock.status).toBe('modulating');
+    expect(parkEval.outOfSpecCount).toBe(0);
+
+    // 4. End-to-end Alaskan D23 bench simulator: 7E1 requires 10 C0 then returns valid 61 01 frame
+    const alaskanSim = new BenchSimulatorTransport({ profile: 'alaskan_d23', latencyMs: 0 });
+    await alaskanSim.connect();
+    const alaskanDriver = new StnDriver(alaskanSim);
+    await alaskanDriver.initialize();
+    const alaskanUds = new UdsEngine(alaskanDriver);
+    await alaskanUds.selectEcu('7E1', '7E9', 'TCM_JR710E_Alaskan');
+    await expect(alaskanUds.sendService('2101', 1000, 0)).rejects.toThrow(/0x7F|serviceNotSupportedInActiveSession/i);
+    await alaskanUds.diagnosticSessionControl(UdsSession.RenaultSupplier);
+    const live2101 = await alaskanUds.sendService('2101', 1000, 0);
+    const decodedLive = decodeJr710eFrame2101(live2101);
+    expect(decodedLive).not.toBeNull();
+    expect(decodedLive!.atfTemp1C).toBe(63);
   });
 });

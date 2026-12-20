@@ -1,6 +1,20 @@
-# Renault Studio v1.0
+# Renault Studio v1.0 — By Sierra Electromotor
 
-Aplicación open-source multiplataforma (**Windows USB** + **Android Bluetooth SPP / USB OTG**) de diagnóstico electrónico automotriz, codificación y rutinas especiales sobre **UDS (ISO 14229-1)** e **ISO-TP (ISO 15765-2)**, enfocada inicialmente en vehículos **Renault y Dacia** y preparada para escalar a otras marcas mediante detección automática de **WMI** en el VIN.
+Aplicación open-source multiplataforma (**Windows USB / Wi-Fi TCP** + **Android Bluetooth SPP / USB OTG**) de diagnóstico electrónico automotriz, pruebas en ruta, actuadores, codificación y rutinas especiales sobre **UDS (ISO 14229-1)**, **KWP2000** e **ISO-TP (ISO 15765-2)**, enfocada inicialmente en vehículos **Renault y Dacia** y preparada para escalar a otras marcas mediante detección automática de **WMI** en el VIN.
+
+---
+
+## Capturas de Pantalla
+
+### Diagnóstico de Red, Códigos de Falla (DTC) y Datos en Vivo Personalizados
+Escaneo completo de módulos CAN, lectura de códigos de falla con contexto/Freeze Frame, listas personalizadas de parámetros en vivo, gráficas combinadas, grabación CSV e informes PDF Pre/Post-Scan.
+
+![Renault Studio — Diagnóstico de Módulos, DTCs y Datos en Vivo](docs/screenshots/diagnostico-datos-en-vivo.jpg)
+
+### Modo de Pruebas en Ruta — Transmisión Automática JATCO JR710E / RE7R01A (Alaskan D23)
+Telemetría en vivo sobre trama `21 01` (`10 C0`) comparada en tiempo real contra las tablas oficiales **ATSG Pág. 5–6**: velocidad actual MTR vs sensor OSS A/T (detección `P0720`), marcha activa, relación actual vs esperada, cobertura de marchas recorridas, tabla de 9 solenoides `SOL MON` con estado `OK / MOD / FUERA` y matriz de embragues, frenos y sprags aplicados.
+
+![Renault Studio — Modo de Pruebas en Ruta JATCO JR710E](docs/screenshots/prueba-en-ruta-jr710e.jpg)
 
 ---
 

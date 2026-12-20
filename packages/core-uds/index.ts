@@ -15,6 +15,7 @@ export * from './ddt2000_parser';
 export * from './dtc_translator';
 export * from './dtc_catalog';
 export * from './actuators';
+export * from './jr710e_road_test';
 
 // Renault / Dacia Brand Package
 export * from './brands/renault_dacia/security_access';

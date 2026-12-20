@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ClipboardList,
   Flame,
+  Gauge,
   Info,
   Play,
   Radar,
@@ -31,6 +32,7 @@ import {
   type UdsEngine,
 } from '@renault-studio/core-uds';
 import { LiveMiniMonitor, type MiniMonitorPreset } from './LiveMiniMonitor';
+import { Jr710eRoadTestPanel } from './Jr710eRoadTestPanel';
 
 interface ActuatorsPanelProps {
   ecu: EcuDefinition;
@@ -91,6 +93,9 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
 
   const isTcm = ecu.txId.trim().toUpperCase() === '7E1';
   const isJr710eTcm = isTcm && isNissanPlatformTcm(vehicleContext);
+  const [tcmMode, setTcmMode] = React.useState<'road_test' | 'routines'>(
+    isJr710eTcm ? 'road_test' : 'routines'
+  );
   const hasDdtActuators = (ddtDb?.actuators?.length ?? 0) > 0;
 
   const actuators = React.useMemo(
@@ -169,6 +174,7 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
     setActiveModal(null);
     setErrorMsg(null);
     setProbe30Results(null);
+    setTcmMode(isJr710eTcm ? 'road_test' : 'routines');
     return () => {
       clearPollTimer();
       const active = runningActuatorRef.current;
@@ -178,7 +184,7 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
       }
       setRunningActuator(null);
     };
-  }, [ecu.id, connected, uds, clearPollTimer]);
+  }, [ecu.id, connected, uds, clearPollTimer, isJr710eTcm]);
 
   const syncSessionLabel = React.useCallback(() => {
     if (!uds) return;
@@ -322,7 +328,7 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
     [busBusy, clearPollTimer, connected, uds]
   );
 
-  const handleProbeKwp30 = React.useCallback(async () => {
+  const handleProbeKwpTcm = React.useCallback(async () => {
     if (!uds || !connected || busBusy || probing30) return;
     await onPauseLiveIfNeeded();
     setProbing30(true);
@@ -330,7 +336,7 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
     try {
       await onSelectTargetChannel();
       const ctrl = new ActuatorController(uds);
-      const res = await ctrl.probeSupportedKwp30Ranges();
+      const res = await ctrl.probeSupportedKwpTcmWorkSupport();
       syncSessionLabel();
       setProbe30Results(res);
     } catch (err) {
@@ -377,6 +383,57 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* TCM Mode Switcher: Road Test Mode (JR710E ATSG Pages 5-6) vs Work Support Routines */}
+      {isTcm && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-renault-border bg-renault-panel px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTcmMode('road_test')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                tcmMode === 'road_test'
+                  ? 'bg-renault-gold text-slate-950 shadow-sm'
+                  : 'border border-renault-border bg-renault-card text-slate-300 hover:border-renault-gold/60'
+              }`}
+            >
+              <Gauge className="h-3.5 w-3.5" />
+              Modo Pruebas en Ruta (JR710E)
+            </button>
+            <button
+              type="button"
+              onClick={() => setTcmMode('routines')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                tcmMode === 'routines'
+                  ? 'bg-renault-gold text-slate-950 shadow-sm'
+                  : 'border border-renault-border bg-renault-card text-slate-300 hover:border-renault-gold/60'
+              }`}
+            >
+              <Sliders className="h-3.5 w-3.5" />
+              Rutinas Work Support (0x31)
+              <span className="rounded-full bg-slate-950/20 px-1.5 py-0.2 font-mono text-[10px]">
+                {totalMenuOptions}
+              </span>
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            {tcmMode === 'road_test'
+              ? 'Tablas ATSG Pág. 5–6 en vivo · Velocidad MTR/OSS · Solenoides SOL MON'
+              : 'Calibraciones y reseteos en parado (contacto ON · 0 km/h · P)'}
+          </span>
+        </div>
+      )}
+
+      {isTcm && tcmMode === 'road_test' ? (
+        <Jr710eRoadTestPanel
+          uds={uds}
+          connected={connected}
+          busBusy={busBusy}
+          onSelectTargetChannel={onSelectTargetChannel}
+          onPauseLiveIfNeeded={onPauseLiveIfNeeded}
+          onSessionLabelChange={onSessionLabelChange}
+        />
+      ) : (
+      <>
       {/* Active Test Banner + Safety Notice */}
       <div className="rounded-xl border border-renault-border bg-renault-panel p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -452,17 +509,18 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
               <div className="flex items-start gap-2 min-w-0 flex-1">
                 <Info className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
                 <span>
-                  El XML oficial DDT2000 de la <strong>JR710E / RE7R01A</strong> (<code className="font-mono text-sky-200">N_H60B_TCM</code>)
-                  solo publica rutinas <strong>Work Support (0x31)</strong> y no define IDs <code className="font-mono text-sky-200">0x30</code> de
-                  solenoides individuales. Para verificar solenoides en vivo sin adivinar comandos, revise las corrientes{' '}
-                  <strong>SOL MON</strong> en <em>Datos en Vivo</em> (resistencia bobinas PWM: 5.0–7.5 Ω · Anti-Interlock: 24–30 Ω).
+                  En la <strong>JR710E / RE7R01A</strong> (<code className="font-mono text-sky-200">N_H60B_TCM</code>),
+                  a diferencia de las CVT Nissan, muchas calibraciones <strong>no llevan contador de degradación ATF</strong>
+                  (solo adaptaciones de embrague que se reajustan o borran con rutina <code className="font-mono text-sky-200">0x31</code>).
+                  Pulsa el botón de la derecha para consultar en solo lectura qué rutinas <code className="font-mono text-sky-200">0x31</code>,
+                  escrituras <code className="font-mono text-sky-200">0x3B</code> y contador ATF (<code className="font-mono text-sky-200">21 03</code>) soporta exactamente tu TCM.
                 </span>
               </div>
               <button
                 type="button"
-                onClick={handleProbeKwp30}
+                onClick={handleProbeKwpTcm}
                 disabled={disabled}
-                title="Consulta de solo lectura (30 00 / 30 20 / 30 40 / 30 60): no activa ningún solenoide"
+                title="Consulta de solo lectura (31 00 / 31 E0 / 3B 00 / 21 03): no borra ni activa nada"
                 className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25 transition disabled:opacity-40 shrink-0"
               >
                 {probing30 ? (
@@ -470,7 +528,7 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
                 ) : (
                   <Radar className="h-3 w-3" />
                 )}
-                Verificar soporte 0x30 (solo lectura)
+                Detectar Rutinas 0x31 / 0x3B / ATF
               </button>
             </div>
             {probe30Results && (
@@ -870,6 +928,8 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
                           )}
                           {modalActuator.protocol === 'routine_31'
                             ? 'Ejecutar Rutina'
+                            : modalActuator.protocol === 'kwp_3b'
+                            ? 'Ejecutar Reinicio'
                             : 'Activar Actuador'}
                         </button>
                       ) : (
@@ -903,6 +963,8 @@ export const ActuatorsPanel: React.FC<ActuatorsPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );
