@@ -17,7 +17,9 @@
     "test": "npm run test --workspace=@renault-studio/core-uds",
     "cap:sync": "npm run cap:sync --workspace=@renault-studio/app",
     "cap:android": "npm run cap:android --workspace=@renault-studio/app",
-    "build:portable": "npm run build && node scripts/build-portable.mjs"
+    "build:portable": "npm run build && node scripts/build-portable.mjs",
+    "ddt:download": "node scripts/download-ddt2000.mjs",
+    "postinstall": "node scripts/download-ddt2000.mjs --postinstall"
   },
   "engines": {
     "node": ">=18.0.0"

@@ -19,11 +19,15 @@ import {
 import { translateDtcDescriptionToEnglish } from '../../packages/core-uds/dtc_translator';
 
 function resolveEcusDirectory(): string | null {
+  const repoLocalEcus = path.resolve(process.cwd(), '..', '..', 'DDT2000data', 'ecus');
+  const cwdLocalEcus = path.resolve(process.cwd(), 'DDT2000data', 'ecus');
   const candidates = [
     process.env.DDT2000_DATA_DIR ? path.join(process.env.DDT2000_DATA_DIR, 'ecus') : null,
     process.env.DDT2000_DATA_DIR ?? null,
     'C:\\DDT2000data\\ecus',
     'D:\\DDT2000data\\ecus',
+    repoLocalEcus,
+    cwdLocalEcus,
   ].filter(Boolean) as string[];
 
   for (const dir of candidates) {

@@ -18,6 +18,44 @@ Telemetría en vivo sobre trama `21 01` (`10 C0`) comparada en tiempo real contr
 
 ---
 
+## Base de Datos DDT2000 (Requisito Obligatorio)
+
+> **OBLIGATORIO:** Para disponer de las listas completas de **Datos en Vivo nativos Renault/Nissan**, descripciones de **códigos DTC**, emparejamiento automático de ECUs y actuadores específicos por vehículo, **es indispensable contar con la base de datos `DDT2000data`** (~339 MB comprimidos, >3.000 archivos `.xml`).
+
+- **Enlace oficial de descarga (`DDT2000data.zip`):**  
+  👉 **[Descargar DDT2000data.zip desde Google Drive](https://drive.google.com/file/d/1gkH252wx66UCR--M3W9KnP3fyYgiXbAi/view?usp=sharing)**
+
+### Opción A — Descarga e instalación automática (Recomendada)
+Al clonar este repositorio y ejecutar `npm install`, el script [scripts/download-ddt2000.mjs](scripts/download-ddt2000.mjs) (`postinstall`) **detecta automáticamente si falta `DDT2000data`**, descarga `DDT2000data.zip` desde el enlace oficial y lo descomprime en `C:\DDT2000data` (o en `./DDT2000data` si no hay permisos en `C:\`).
+
+```bash
+git clone https://github.com/sierraelectromotor-dev/Renault_Studio.git
+cd Renault_Studio
+npm install
+```
+
+También puedes ejecutar o reintentar la descarga en cualquier momento con:
+```bash
+npm run ddt:download
+```
+*(Si necesitas omitir la descarga automática en un entorno sin internet o CI, ejecuta `SKIP_DDT2000_DOWNLOAD=1 npm install`.)*
+
+### Opción B — Instalación manual obligatoria (si prefieres descargar desde el navegador)
+1. Descarga **`DDT2000data.zip`** desde:  
+   https://drive.google.com/file/d/1gkH252wx66UCR--M3W9KnP3fyYgiXbAi/view?usp=sharing
+2. Descomprime el archivo en la raíz del disco `C:\` de modo que quede exactamente esta estructura:
+   ```text
+   C:\DDT2000data\
+   └── ecus\
+       ├── N_H60B_TCM_20160331_20170127T130720.xml
+       ├── EDC17C42_...xml
+       └── ... (+3.000 archivos .xml)
+   ```
+   *(Evita que quede duplicada como `C:\DDT2000data\DDT2000data\ecus`. También puedes ubicarla en `D:\DDT2000data\ecus`, dentro del proyecto en `./DDT2000data/ecus`, o definir la variable de entorno `DDT2000_DATA_DIR`.)*
+3. Inicia Renault Studio con `npm run dev`: el puente local detectará los XML automáticamente al arrancar.
+
+---
+
 ## 1. Vehículos e Interfaces Soportadas
 
 ### Modelos Renault / Dacia (Base DDT4ALL/EcuTweaker desacoplada)
@@ -90,8 +128,11 @@ renault-studio/
 
 ### Pasos
 ```bash
-# 1. Instalar dependencias de todos los workspaces
+# 1. Instalar dependencias y descargar automáticamente DDT2000data si aún no existe
 npm install
+
+# (Opcional) Descargar/reparar manualmente la base DDT2000data
+npm run ddt:download
 
 # 2. Ejecutar suite de pruebas unitarias del motor core-uds
 npm test

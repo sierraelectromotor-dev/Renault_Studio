@@ -32,3 +32,7 @@ apps/studio-app/android/capacitor.settings.gradle
 
 # Backups generated during testing
 backups/
+
+# Local DDT2000 database (downloaded via `npm install` / `npm run ddt:download`)
+DDT2000data/
+DDT2000data.zip
