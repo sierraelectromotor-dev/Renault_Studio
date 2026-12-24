@@ -1,6 +1,8 @@
-# Renault Studio v1.0 — By Sierra Electromotor
+# Renault Studio v1.0 — By Sierra Electromotor / [StandardIO](https://www.standardio.dev/)
 
 Aplicación open-source multiplataforma (**Windows USB / Wi-Fi TCP** + **Android Bluetooth SPP / USB OTG**) de diagnóstico electrónico automotriz, pruebas en ruta, actuadores, codificación y rutinas especiales sobre **UDS (ISO 14229-1)**, **KWP2000** e **ISO-TP (ISO 15765-2)**, enfocada inicialmente en vehículos **Renault y Dacia** y preparada para escalar a otras marcas mediante detección automática de **WMI** en el VIN.
+
+> Desarrollado por **[StandardIO](https://www.standardio.dev/)** — Estudio de ingeniería de hardware, diseño de PCB, sistemas embebidos, ingeniería inversa y software técnico a la medida desde Cartagena, Colombia para Latinoamérica y España.
 
 ---
 
@@ -194,6 +196,19 @@ cd apps/studio-app/android
 2. **Protección por Voltaje (`AT RV`):** Los procedimientos críticos verifican voltaje de batería antes de iniciar (≥ 12.2V en EPS/Airbag/UCH, ≥ 12.0V en Inyectores/DPF).
 3. **Seed & Key Modular (`security_access.ts`):** El proyecto incluye un proveedor de banco para pruebas seguras y expone `SecurityAccessManager.registerProvider(...)` para conectar módulos externos/licenciados por ECU sin modificar el núcleo UDS.
 4. **Escalabilidad Multi-Marca (`wmi_router.ts`):** Registra nuevos WMI con `defaultWmiRouter.registerWmi(...)` y añade nuevos paquetes bajo `packages/core-uds/brands/<marca>/`.
+
+---
+
+## Desarrollado por StandardIO
+
+**Renault Studio** es un caso real de ingeniería de software automotriz y comunicación sobre bus CAN desarrollado por **[StandardIO](https://www.standardio.dev/)**.
+
+Si tu empresa necesita desarrollar hardware electrónico a la medida, software técnico/CANbus, telemetría industrial o rescatar equipos sin soporte del fabricante (atención desde Cartagena, Colombia para toda Latinoamérica y España):
+
+- **Sitio web y portafolio:** [www.standardio.dev](https://www.standardio.dev/)
+- **Diseño de productos electrónicos (Colombia, LATAM y España):** [standardio.dev/diseno-electronico-colombia-latam-espana](https://www.standardio.dev/diseno-electronico-colombia-latam-espana)
+- **Ingeniería inversa y repuestos electrónicos sin soporte:** [standardio.dev/repuestos-electronicos-descontinuados](https://www.standardio.dev/repuestos-electronicos-descontinuados)
+- **Contacto directo con ingeniería:** [standardio.dev/#contacto](https://www.standardio.dev/#contacto)
 
 ---
 
